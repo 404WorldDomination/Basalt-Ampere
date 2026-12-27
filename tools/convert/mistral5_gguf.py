@@ -67,6 +67,7 @@ class Source:
                 previous = off + n
 
         blocks = re.findall(r"[M*][-E]?", g.pattern)
+        self.leave_out_drafter(len(blocks))
         self.block = [i for i, b in enumerate(blocks) for _ in b]
         for key, expected in {
             "block_count": len(blocks), "embedding_length": g.n_embd, "expert_count": g.n_expert,
@@ -79,6 +80,17 @@ class Source:
         }.items():
             if self.kv.get("nemochonk." + key) != expected:
                 raise S.ConvertError(f"nemochonk.{key} disagrees with params.json")
+
+    def leave_out_drafter(self, blocks):
+        """Some GGUFs carry the MTP layer as one more block. The pack takes that layer from the release, so it is left out."""
+        extra = self.kv.get("nemochonk.nextn_predict_layers") or 0
+        if not extra or self.kv.get("nemochonk.block_count") != blocks + extra:
+            return
+        self.kv = {k: v[:blocks] if k.startswith("nemochonk.") and isinstance(v, list) and len(v) == blocks + extra else v
+                   for k, v in self.kv.items()}
+        self.kv["nemochonk.block_count"] = blocks
+        drop = tuple(f"blk.{i}." for i in range(blocks, blocks + extra))
+        self.tensors = {k: v for k, v in self.tensors.items() if not k.startswith(drop)}
 
     def need(self, name, shape):
         if name not in self.tensors:
