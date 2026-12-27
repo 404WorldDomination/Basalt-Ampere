@@ -91,6 +91,7 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   overflow-safe FP16 block-MMA accumulation with FP32 outer folding, preserving exact 32-bit row identity across batch and
   window widths, CUDA graph replay, and `--gpu-mode split`. Prompt chunks run block-scaled MXFP8 (`mxf8f6f4`, FP32
   accumulation) with row-invariant chunk splits and alias STQ activation scratch onto dead attention buffers.
+  Below `sm_120`, which lacks that instruction, they run on FP16 activations with FP16 sums per 128 inputs.
 
 ## Memory
 
@@ -237,6 +238,13 @@ Prompt read, tok/s (`-p`, one run):
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | NVFP4 | 11,218 | 14,940 | 14,554 | 13,496 | 12,356 | 10,170 | 7,484 |
 | MXFP8 | 5,443 | 6,271 | 6,220 | 6,063 | 5,823 | 5,283 | 4,452 |
+
+## Ablation
+
+`--ablate FILE` applies an OpenUncensored `abliteration_edit.safetensors` file at inference time without rewriting
+the pack. For each active layer and sublayer (`V.layers.<l>.{attn,mlp}.V` and `.s`), the engine projects the FP32
+sublayer output away from the unit direction before the post-sublayer norm (`o <- o - s (o . v) v`). Works across
+NVFP4, MXFP8, and STQ packs (single-card and split), as well as native GGUF packs (single-card).
 
 ## Not supported
 

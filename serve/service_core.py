@@ -385,6 +385,7 @@ class ServiceCore:
         self.pool_balance = None   # --pool-balance: None keeps a warm replica while it has a free slot
         self.idle_sleep_s = 0
         self.min_free_vram_mib = 0
+        self.min_free_vram_wait_s = 15.0                     # seconds a load waits for it; 0 waits without a limit
         self.before_load = None
         self.vram_reserve = None                         # last POST /v1/vram reserve (None: the start's)
         self.reasoning_budget_tokens = 0                 # default thinking budget (0: none)

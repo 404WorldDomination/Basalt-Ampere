@@ -26,10 +26,10 @@ constexpr int RS_W = 128, MW_W = 2, RS_WG = 64;
 // smaller blocks
 constexpr bool kTM = BASALT_CUDA_CC >= 90;
 const Kernel& nvfp4_wide(int nt) {
-    static const Kernel k1 = make_kernel<F, RS_W, 1, CH, ST, 1, MW_W, 1, kTM>(),
-                        k2 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 1, kTM>(),
-                        k4 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 1, kTM>(),
-                        k8 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 2, kTM>();
+    static const Kernel k1 = make_kernel<F, RS_W, 1, CH, ST, 1, MW_W, 1, true>(),
+                        k2 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 1, true>(),
+                        k4 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 1, true>(),
+                        k8 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 2, true>();
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
 
