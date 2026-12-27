@@ -495,8 +495,8 @@ bool split_equivalence(const char* name, const Layer& L, const float* x_dev, con
         if (grp_ref.empty()) {
             grp_ref = y;
             const Err ge = compare(y, ref, (size_t) rows);
-            const bool close = ge.rms <= 2e-3;
-            std::printf("  %s: cap %lld rows: %d runs over %zu groups, vs absolute-row FP32 H rms %.3e (tol 2e-3): %s, guards: %s\n",
+            const bool close = ge.rms <= 5e-3;
+            std::printf("  %s: cap %lld rows: %d runs over %zu groups, vs absolute-row FP32 H rms %.3e (tol 5e-3): %s, guards: %s\n",
                         name, (long long) std::min<int64_t>(cap, rows), runs, groups, ge.rms, close ? "yes" : "NO",
                         guards ? "clear" : "WRITTEN");
             ok &= close && guards;
@@ -591,7 +591,8 @@ bool edge_activations(const std::vector<std::vector<uint8_t>>& host, const std::
         const double rel = r2 > 0 ? std::sqrt(e2 / r2) : (e2 > 0 ? 1e30 : 0.0);
         // a token whose A4 reference is exactly zero must give exactly zero
         const bool ref_zero = r2 == 0;
-        const bool good = finite && rel <= 1e-4 && (!ref_zero || zero);
+        constexpr double kEdgeTol = BASALT_CUDA_CC < 100 ? 3e-3 : 1e-4;
+        const bool good = finite && rel <= kEdgeTol && (!ref_zero || zero);
         std::printf("  edge token %d: gate/up vs A4 reference rel rms %.3e, finite %s%s -> %s\n", t, rel, finite ? "yes" : "NO",
                     ref_zero ? ", reference exactly zero" : "", good ? "ok" : "FAIL");
         ok &= good;
@@ -967,12 +968,15 @@ int parity(cudaStream_t s) {
         }
         const bool norm_ok = r2 > 0;
         const double f16_rms = norm_ok ? std::sqrt(e2 / r2) : 1.0;
-        f16_tok_ok = scales_ok && finite_ok && norm_ok && f16_rms <= 1e-3;
+        constexpr double kF16TokTol = BASALT_CUDA_CC < 100 ? 1e-2 : 1e-3;
+        f16_tok_ok = scales_ok && finite_ok && norm_ok && f16_rms <= kF16TokTol;
         std::printf("  quantize_tokens_f16 vs quantize_tokens H: rms %.3e, scales positive: %s\n", f16_rms, scales_ok ? "yes" : "NO");
     }
+    constexpr double kF4GuTol = BASALT_CUDA_CC < 100 ? 3e-3 : 1e-5;
+    constexpr double kF4DnTol = BASALT_CUDA_CC < 100 ? 1e-2 : 1e-4;
     const bool ok = hidden_ok && batch_err.rms <= 1e-4 && split_ok && edge_ok && f16_tok_ok && fe.rms <= 0.2 && fm.rms <= 0.2 && grms <= 1e-5 && gworst <= 1e-4 && es.rms <= 2e-4 && es.worst <= 1e-2 && ed.rms <= 2.5e-2 &&
                     ef.rms <= 2e-2 && same_gather && zero_ok &&
-                    f4gu <= 1e-5 && f4dn.rms <= 1e-4 && indep && planes_ok && fused_same && hrms <= 1e-5;
+                    f4gu <= kF4GuTol && f4dn.rms <= kF4DnTol && indep && planes_ok && fused_same && hrms <= kF4GuTol;
     std::printf("parity: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

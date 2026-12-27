@@ -834,17 +834,17 @@ int main(int argc, char** argv) {
         std::printf("FAIL MXFP4 weights!\n");
         return 1;
     }
+    if (colmajor_section() != 0) {
+        std::printf("FAIL MXFP4 column-major weights!\n");
+        return 1;
+    }
 #if BASALT_CUDA_CC >= 89
     if (!resident_down()) {
         std::printf("FAIL MXFP4 resident weights!\n");
         return 1;
     }
-    if (colmajor_section() != 0) {
-        std::printf("FAIL MXFP4 column-major weights!\n");
-        return 1;
-    }
 #else
-    std::printf("SKIP: MXFP4 resident-down and column-major layouts require sm_89+ (no pre-sm_89 software fallback)\n");
+    std::printf("SKIP: MXFP4 resident-down sectors require sm_89+ (no pre-sm_89 software fallback)\n");
 #endif
     // Weighted scatter-add (dst_tok + dst_weights) parity vs explicit scatter + host weighted sum.
     {

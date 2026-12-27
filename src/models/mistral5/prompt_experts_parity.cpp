@@ -185,11 +185,14 @@ int main() {
     // the whole-layer product's bits against those it was frozen at (FNV-1a); the
     // kernel is checked against double precision by moe_mxfp8_test, and every run below is checked against this one
     const auto frozen = [&](const char* what, uint64_t want) {
-#if BASALT_CUDA_CC < 100
+#if BASALT_CUDA_CC >= 89 && BASALT_CUDA_CC < 100
         uint64_t hash = 1469598103934665603ull;
         for (size_t i = 0; i < n_out * 4; ++i) hash = (hash ^ reinterpret_cast<const uint8_t*>(whole.data())[i]) * 1099511628211ull;
         std::printf("frozen hash, %s, %016llx: %s\n", what, (unsigned long long) hash, hash == want ? "identical" : "FAIL differs");
         failed += hash != want;
+#else
+        (void) what;
+        (void) want;
 #endif
     };
     frozen("routes as drawn", 0xd51aa06086524600ull);
@@ -267,6 +270,9 @@ int main() {
         std::vector<float> by_rows;   // the first layout's rows: the others hold the same weights
         for (const char* layout : {"rows", "columns", "sectors"}) {
             colmajor = !std::strcmp(layout, "columns"), sectors = !std::strcmp(layout, "sectors");
+#if BASALT_CUDA_CC < 89
+            if (sectors) continue;   // resident MXFP4 sectors require sm_89+
+#endif
             // the down weights as the tier stores them in this layout: read as anything else, codes would pass for scales
             std::vector<uint8_t> stored = host;
             if (colmajor)

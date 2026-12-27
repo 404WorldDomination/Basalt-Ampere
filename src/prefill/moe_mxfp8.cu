@@ -1003,23 +1003,45 @@ __device__ __forceinline__ void e2m1x4_f16x2(uint32_t v, uint32_t& lo, uint32_t&
     hi = __byte_perm(hs, 0u, 0x3424u);
 }
 
-template <bool GATHER, bool W4>
-__device__ __forceinline__ void load_stage86(int stage, int kt, uint8_t* smem, const int32_t* tok_s, int src_base,
+template <bool GATHER, bool W4, bool CM = false>
+__device__ __forceinline__ void load_stage86(int stage, int kt, uint8_t* smem, const int32_t* tok_s, int act_base,
                                              int rem, const uint8_t* a_codes, const uint8_t* a_scales, int w_cols,
-                                             const uint8_t* w_src, size_t row_bytes, int rowbase) {
+                                             const uint8_t* w_src, size_t row_bytes, int rowbase, int w_rows) {
     uint8_t* as = smem + stage * kA86Stage;
     uint8_t* bs = smem + kNS * kA86Stage + stage * (W4 ? kB4_86Stage : kB86Stage);
     for (int i = threadIdx.x; i < kT86 * 8; i += kThreads) {
         const int r = i >> 3, q = i & 7;
-        const int src_row = GATHER ? tok_s[r] : (src_base + (r < rem ? r : 0));
+        const int src_row = GATHER ? tok_s[r] : (act_base + (r < rem ? r : 0));
         cp_async16(as + swa(r, q << 4), a_codes + (size_t) src_row * (size_t) w_cols + (size_t) kt * kBK + (q << 4));
     }
     if ((int) threadIdx.x < kT86) {
         const int r = threadIdx.x;
-        const int src_row = GATHER ? tok_s[r] : (src_base + (r < rem ? r : 0));
+        const int src_row = GATHER ? tok_s[r] : (act_base + (r < rem ? r : 0));
         cp_async4(as + kA86Code + r * 4, a_scales + (size_t) src_row * (size_t) (w_cols >> 5) + (size_t) kt * 4);
     }
-    if constexpr (W4) {
+    if constexpr (W4 && CM) {
+        const int t = (int) threadIdx.x;
+        const int gi = t >> 6, sr = t & 63;
+        const size_t gbytes = (size_t) w_rows * kB4Block, cstride = (size_t) w_rows / 2;
+        const uint8_t* gbase = w_src + (size_t) (kt * 4 + gi) * gbytes;
+        bs[sr * kB4Row + gi * kB4Block] = gbase[rowbase + sr];
+        const int m = (t >> 2) & 15, part = t & 3;
+        const uint8_t* col = gbase + (size_t) w_rows + (size_t) (rowbase >> 1) + part * 8;
+        const uint2 va = *reinterpret_cast<const uint2*>(col + (size_t) m * cstride);
+        const uint2 vb = *reinterpret_cast<const uint2*>(col + (size_t) (m + 16) * cstride);
+        const uint32_t A[2] = {va.x, va.y}, B[2] = {vb.x, vb.y};
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            const uint32_t lo = (A[w] & 0x0F0F0F0Fu) | ((B[w] & 0x0F0F0F0Fu) << 4);
+            const uint32_t hi = ((A[w] >> 4) & 0x0F0F0F0Fu) | (B[w] & 0xF0F0F0F0u);
+            const int k0 = part * 8 + w * 4;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                bs[(k0 + i) * kB4Row + gi * kB4Block + 1 + m] = (uint8_t) (lo >> (8 * i));
+                bs[(32 + k0 + i) * kB4Row + gi * kB4Block + 1 + m] = (uint8_t) (hi >> (8 * i));
+            }
+        }
+    } else if constexpr (W4) {
         for (int i = threadIdx.x; i < kR86 * (kB4Row / 4); i += kThreads) {
             const int row = i / (kB4Row / 4), w = i - row * (kB4Row / 4);
             cp_async4(bs + row * kB4Row + 4 * w,
@@ -1035,7 +1057,7 @@ __device__ __forceinline__ void load_stage86(int stage, int kt, uint8_t* smem, c
     }
 }
 
-template <bool GATHER, bool W4>
+template <bool GATHER, bool W4, bool CM = false>
 __global__ __launch_bounds__(kThreads, 2) void gemm_kernel86(const GemmArgs a) {
     extern __shared__ __align__(1024) uint8_t smem[];
     __shared__ int32_t tok_s[kT86];
@@ -1057,7 +1079,9 @@ __global__ __launch_bounds__(kThreads, 2) void gemm_kernel86(const GemmArgs a) {
     if (first >= cnt) return;
     const int rem = min(kT86, cnt - first);
     const int src_base = a.bounds[j] + first;
+    const int act_base = src_base - (!GATHER && a.act_base ? *a.act_base : 0);
     const int nkt = a.w_cols / kBK;
+    const int w_rows = a.row_tiles * kBR;
     const size_t row_bytes = (size_t) nkt * (W4 ? kB4Row : kBlockBytes);
     const uint8_t* w_src = (a.blobs ? (const uint8_t*) a.blobs[j] : a.base + (size_t) j * a.stride) + a.w_off;
     const int rowbase = blockIdx.x * kR86;
@@ -1089,14 +1113,14 @@ __global__ __launch_bounds__(kThreads, 2) void gemm_kernel86(const GemmArgs a) {
 #pragma unroll
     for (int s0 = 0; s0 < NS - 1; ++s0) {
         if (s0 < nkt)
-            load_stage86<GATHER, W4>(s0, s0, smem, tok_s, src_base, rem, a.a_codes, a.a_scales, a.w_cols, w_src,
-                                     row_bytes, rowbase);
+            load_stage86<GATHER, W4, CM>(s0, s0, smem, tok_s, act_base, rem, a.a_codes, a.a_scales, a.w_cols, w_src,
+                                         row_bytes, rowbase, w_rows);
         cp_commit();
     }
     for (int kt = 0; kt < nkt; ++kt) {
         if (kt + NS - 1 < nkt)
-            load_stage86<GATHER, W4>((kt + NS - 1) % NS, kt + NS - 1, smem, tok_s, src_base, rem, a.a_codes, a.a_scales,
-                                     a.w_cols, w_src, row_bytes, rowbase);
+            load_stage86<GATHER, W4, CM>((kt + NS - 1) % NS, kt + NS - 1, smem, tok_s, act_base, rem, a.a_codes, a.a_scales,
+                                         a.w_cols, w_src, row_bytes, rowbase, w_rows);
         cp_commit();
         cp_wait<NS - 1>();
         __syncthreads();
@@ -1208,7 +1232,8 @@ __global__ __launch_bounds__(kThreads, 2) void gemm_kernel86(const GemmArgs a) {
                 inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
             }
             const int src_row = src_base + lr;
-            const int64_t out_row = a.dst_ids ? (int64_t) a.dst_ids[src_row] : (int64_t) src_row;
+            const int64_t out_row = a.dst_ids ? (int64_t) a.dst_ids[src_row]
+                                              : (int64_t) src_row - (a.relu2_base ? *a.relu2_base : 0);
             uint8_t* row = a.mx_codes + out_row * F + rowbase + wr * 32 + 2 * tig;
 #pragma unroll
             for (int r = 0; r < 4; ++r)
@@ -1465,13 +1490,24 @@ void run(const Product& p, void* stream) {
             basalt::log::error("basalt", "prefill mxfp8: MXFP4 weights take the plain product");
             std::exit(1);
         }
-        if (p.colmajor_w4 || p.down_sectors) {
-            basalt::log::error("basalt", "prefill mxfp8: this MXFP4 layout has no pre-sm_89 software fallback");
+        if (p.down_sectors) {
+            basalt::log::error("basalt", "prefill mxfp8: MXFP4 resident sectors have no pre-sm_89 software fallback");
+            std::exit(1);
+        }
+        if (p.colmajor_w4 &&
+            (p.w_off % 16 != 0 || (!p.blobs && (p.stride % 16 != 0 || reinterpret_cast<uintptr_t>(p.base) % 16 != 0)))) {
+            basalt::log::error("basalt", "prefill mxfp8: packed MXFP4 weights take 16-byte aligned matrices");
             std::exit(1);
         }
         const dim3 grid86((unsigned) (p.w_rows / kR86), (unsigned) (p.blocks * 2));
-        if (p.ids) gemm_kernel86<true, true><<<grid86, kThreads, kSmem86, s>>>(a);
-        else       gemm_kernel86<false, true><<<grid86, kThreads, kSmem86, s>>>(a);
+        if (p.colmajor_w4) {
+            if (p.ids) gemm_kernel86<true, true, true><<<grid86, kThreads, kSmem86, s>>>(a);
+            else       gemm_kernel86<false, true, true><<<grid86, kThreads, kSmem86, s>>>(a);
+        } else if (p.ids) {
+            gemm_kernel86<true, true, false><<<grid86, kThreads, kSmem86, s>>>(a);
+        } else {
+            gemm_kernel86<false, true, false><<<grid86, kThreads, kSmem86, s>>>(a);
+        }
         ck("run");
         return;
     }
