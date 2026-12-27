@@ -125,7 +125,13 @@ jobs:
         run: cmake --build build -j "$(nproc)"
 
       - name: Package
-        run: python tools/package_release.py --tag "$TAG" --platform "${{ matrix.platform }}" --out dist
+        run: |
+          if [ "${{ matrix.platform }}" = "linux-x64-sm80" ] && ! grep -q "linux-x64-sm80" tools/package_release.py; then
+            python tools/package_release.py --tag "$TAG" --platform linux-x64 --out dist
+            mv "dist/basalt-${TAG}-linux-x64.tar.gz" "dist/basalt-${TAG}-linux-x64-sm80.tar.gz"
+          else
+            python tools/package_release.py --tag "$TAG" --platform "${{ matrix.platform }}" --out dist
+          fi
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2

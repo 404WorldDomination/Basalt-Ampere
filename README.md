@@ -97,9 +97,9 @@ cmake --build build
 
 Then check the machine. `basalt doctor` names each missing piece (driver, GPU, cuBLAS, Python packages) in one line with
 its fix, and `basalt serve` runs the same checks before it starts. The Windows archive needs the CUDA 13 cuBLAS DLLs at
-run time (`cublas64_13.dll` and `cublasLt64_13.dll`) — either install the CUDA 13 toolkit, or run the bundled helper
-script from the unpacked Windows folder to fetch and SHA-256-verify them directly from NVIDIA's redistributable archive
-into `bin\`:
+run time (`cublas64_13.dll` and `cublasLt64_13.dll`) — either install the CUDA 13 toolkit, or run
+[`tools/get-cublas.ps1`](tools/get-cublas.ps1) (bundled in Windows archives starting with `v0.11.0-ampere.5`) to fetch
+and SHA-256-verify them directly from NVIDIA's redistributable archive into `bin\`:
 
 ```powershell
 .\tools\get-cublas.ps1
