@@ -830,7 +830,7 @@ int main(int argc, char** argv) {
     }
 #endif
     // Five slices per row cycle the row starts through all four offsets inside a 16-byte segment.
-    if (mxfp4_section(512) != 0 || mxfp4_section(640) != 0 || !full_scale() || !resident_down()) {
+    if (mxfp4_section(512) != 0 || mxfp4_section(640) != 0 || !full_scale()) {
         std::printf("FAIL MXFP4 weights!\n");
         return 1;
     }

@@ -139,11 +139,21 @@ float f16(float v) { return ggml_fp16_to_fp32(ggml_fp32_to_fp16(v)); }
 }
 void a4_round(const float* x, float* y, int n) {
 #if BASALT_CUDA_CC < 100
-    // no FP4 tensor cores: the product reads the activations as FP16, a row with an extreme largest value scaled by it
+    // no FP4 tensor cores: per-row symmetric int8 (ada_quantize_i8_kernel / ada_dequant_nvfp4_to_i8_kernel)
     float amax = 0.0f;
     for (int i = 0; i < n; ++i) amax = std::max(amax, std::fabs(x[i]));
-    const float g = amax > 1024.0f || (amax > 0.0f && amax < 1e-3f) ? amax : 1.0f, inv = 1.0f / g;
-    for (int i = 0; i < n; ++i) y[i] = std::isfinite(inv) ? f16(x[i] * inv) * g : 0.0f;
+    const float s = amax * (1.0f / 127.0f);
+    if (!std::isfinite(amax) || amax <= 0.0f || s <= 0.0f || !std::isfinite(s)) {
+        std::fill(y, y + n, 0.0f);
+        return;
+    }
+    const float x_scale = amax < 1e-36f ? 1.8446744073709552e19f : 1.0f;
+    const float inv = 127.0f / (amax * x_scale);
+    for (int i = 0; i < n; ++i) {
+        const float v = (x[i] * x_scale) * inv;
+        const int qi = std::isfinite(v) ? std::max(-127, std::min(127, (int) std::nearbyint(v))) : 0;
+        y[i] = (float) qi * s;
+    }
 #else
     float amax = 0.0f;
     for (int i = 0; i < n; ++i) amax = std::max(amax, std::fabs(x[i]));
@@ -355,11 +365,11 @@ bool token_planes_match(const F4& f, const Layer& L, const float* x_dev, const i
     ck(cudaMemcpy(gt.data(), gst.p, gt.size() * 4, cudaMemcpyDeviceToHost), "d");
     ck(cudaMemcpy(tox.data(), f.tox.p, tox.size() * 4, cudaMemcpyDeviceToHost), "d");
     int64_t bad = 0;
-#if BASALT_CUDA_CC < 100   // both are plain FP16 rows with a scale a row
+#if BASALT_CUDA_CC < 100   // both are plain symmetric int8 rows with a scale a row
     for (size_t p = 0; p < (size_t) rows; ++p) {
         const size_t t = (size_t) L.src[p];
         bad += std::memcmp(&gs[p], &gt[t], 4) != 0;
-        bad += std::memcmp(tiles.data() + p * N * 2, tok.data() + t * N * 2, (size_t) N * 2) != 0;
+        bad += std::memcmp(tiles.data() + p * N, tok.data() + t * N, (size_t) N) != 0;
     }
 #else
     const uint8_t* scales = tok.data() + (size_t) L.T * (N / 2);
@@ -472,18 +482,39 @@ bool split_equivalence(const char* name, const Layer& L, const float* x_dev, con
     for (int32_t c : L.cnt) maxcnt = std::max<int64_t>(maxcnt, c);
     bool ok = true;
     int runs_unsplit = 0, runs_small = 0;
+    std::vector<float> grp_ref;
     for (int64_t cap : {(int64_t) 1 << 40, (int64_t) 2 * 64 + 1, (int64_t) 65, maxcnt, (int64_t) 1}) {
         F4Run r(std::min<int64_t>(rows, std::max(cap, maxcnt)));
         ck(cudaMemsetAsync(b.dm.p, 0xff, (size_t) rows * N * 4, s), "clr");
         bool guards = true;
         const int runs = run_fp4_group(f, r, b, L, x_dev, src_dev.as<int32_t>(), blob, cap, guards, s);
         const std::vector<float> y = download(b.dm, (size_t) rows * N);
+#if BASALT_CUDA_CC < 100
+        // run_group passes H through FP16 (dst_f16 -> quantize_f16), while run_fp4 quantizes FP32 H directly.
+        // Every capped split must be bitwise identical to the unsplit run_group, and run_group must match run_fp4 within FP16 H rounding.
+        if (grp_ref.empty()) {
+            grp_ref = y;
+            const Err ge = compare(y, ref, (size_t) rows);
+            const bool close = ge.rms <= 2e-3;
+            std::printf("  %s: cap %lld rows: %d runs over %zu groups, vs absolute-row FP32 H rms %.3e (tol 2e-3): %s, guards: %s\n",
+                        name, (long long) std::min<int64_t>(cap, rows), runs, groups, ge.rms, close ? "yes" : "NO",
+                        guards ? "clear" : "WRITTEN");
+            ok &= close && guards;
+        } else {
+            const bool same = std::memcmp(y.data(), grp_ref.data(), grp_ref.size() * 4) == 0;
+            std::printf("  %s: cap %lld rows: %d runs over %zu groups, bitwise equal to unsplit run_group: %s, guards: %s\n",
+                        name, (long long) std::min<int64_t>(cap, rows), runs, groups, same ? "yes" : "NO",
+                        guards ? "clear" : "WRITTEN");
+            ok &= same && guards;
+        }
+#else
         const bool same = std::memcmp(y.data(), ref.data(), ref.size() * 4) == 0;
-        if (cap > rows) runs_unsplit = runs;
-        if (cap == 65) runs_small = runs;
         std::printf("  %s: cap %lld rows: %d runs over %zu groups, bitwise equal to the absolute-row sequence: %s, guards: %s\n",
                     name, (long long) std::min<int64_t>(cap, rows), runs, groups, same ? "yes" : "NO", guards ? "clear" : "WRITTEN");
         ok &= same && guards;
+#endif
+        if (cap > rows) runs_unsplit = runs;
+        if (cap == 65) runs_small = runs;
         if (cap == 1) ok &= runs == (int) n;
     }
     ok &= runs_unsplit == (int) groups && runs_small > (int) groups;   // the split really happened, and only when capped
@@ -536,7 +567,12 @@ bool edge_activations(const std::vector<std::vector<uint8_t>>& host, const std::
     const std::vector<float> y = download(gu, (size_t) R * 1280);
     std::vector<float> w((size_t) 2 * FF * N);
     const auto* tr = ggml_get_type_traits(GGML_TYPE_NVFP4);
-    for (int r = 0; r < 2 * FF; ++r) tr->to_float(host[0].data() + (size_t) r * GU_ROW, w.data() + (size_t) r * N, N);
+    for (int r = 0; r < 2 * FF; ++r) {
+        tr->to_float(host[0].data() + (size_t) r * GU_ROW, w.data() + (size_t) r * N, N);
+#if BASALT_CUDA_CC < 100
+        a4_round(w.data() + (size_t) r * N, w.data() + (size_t) r * N, N);
+#endif
+    }
     bool ok = true;
     std::vector<float> x4(N);
     for (int t = 0; t < R; ++t) {
@@ -721,6 +757,14 @@ int parity(cudaStream_t s) {
         std::vector<float> wgu((size_t) 2 * FF * N), wd((size_t) N * FF);
         for (int r = 0; r < 2 * FF; ++r) tr->to_float(host[(size_t) e].data() + (size_t) r * GU_ROW, wgu.data() + (size_t) r * N, N);
         for (int r = 0; r < N; ++r) tr->to_float(host[(size_t) e].data() + DOWN_OFF + (size_t) r * D_ROW, wd.data() + (size_t) r * FF, FF);
+#if BASALT_CUDA_CC < 100
+        std::vector<float> wgu4(wgu.size()), wd4(wd.size());
+        for (int r = 0; r < 2 * FF; ++r) a4_round(wgu.data() + (size_t) r * N, wgu4.data() + (size_t) r * N, N);
+        for (int r = 0; r < N; ++r) a4_round(wd.data() + (size_t) r * FF, wd4.data() + (size_t) r * FF, FF);
+#else
+        const std::vector<float>& wgu4 = wgu;
+        const std::vector<float>& wd4 = wd;
+#endif
         std::vector<float> wgu16(wgu.size()), wd16(wd.size());
         for (size_t i = 0; i < wgu.size(); ++i) wgu16[i] = f16(wgu[i] * (i < (size_t) FF * N ? sg : su));
         for (size_t i = 0; i < wd.size(); ++i) wd16[i] = f16(wd[i] * sd);
@@ -733,6 +777,8 @@ int parity(cudaStream_t s) {
             for (int k = 0; k < FF; ++k) {
                 const float* wg = wgu.data() + (size_t) k * N;
                 const float* wu = wgu.data() + (size_t) (FF + k) * N;
+                const float* wg4 = wgu4.data() + (size_t) k * N;
+                const float* wu4 = wgu4.data() + (size_t) (FF + k) * N;
                 const float* wg16 = wgu16.data() + (size_t) k * N;
                 const float* wu16 = wgu16.data() + (size_t) (FF + k) * N;
                 double g = 0, u = 0, gd = 0, ud = 0, g16 = 0, u16 = 0, g4 = 0, u4 = 0;
@@ -743,8 +789,8 @@ int parity(cudaStream_t s) {
                     ud += (double) wu[c] * xt[c];
                     g16 += (double) wg16[c] * x16[(size_t) c];
                     u16 += (double) wu16[c] * x16[(size_t) c];
-                    g4 += (double) wg[c] * x4[(size_t) c];
-                    u4 += (double) wu[c] * x4[(size_t) c];
+                    g4 += (double) wg4[c] * x4[(size_t) c];
+                    u4 += (double) wu4[c] * x4[(size_t) c];
                 }
                 r_gu[(size_t) p * 1280 + k] = (float) g;
                 r_gu[(size_t) p * 1280 + FF + k] = (float) u;
@@ -761,7 +807,7 @@ int parity(cudaStream_t s) {
             q8_round(h.data(), hr.data(), FF);
             a4_round(h4.data(), h4r.data(), FF);
             for (int o = 0; o < N; ++o) {
-                const float* w = wd.data() + (size_t) o * FF;
+                const float* w = wd4.data() + (size_t) o * FF;
                 double a = 0;
                 for (int k = 0; k < FF; ++k) a += (double) w[k] * h4r[(size_t) k];
                 r_dn4[(size_t) p * N + o] = (float) a;
@@ -769,7 +815,7 @@ int parity(cudaStream_t s) {
             for (int k = 0; k < FF; ++k) h4[(size_t) k] = basalt::kernels::f32_from_bf16(hidden[(size_t) p * FF + k]);
             a4_round(h4.data(), h4r.data(), FF);
             for (int o = 0; o < N; ++o) {
-                const float* w = wd.data() + (size_t) o * FF;
+                const float* w = wd4.data() + (size_t) o * FF;
                 double a = 0;
                 for (int k = 0; k < FF; ++k) a += (double) w[k] * h4r[(size_t) k];
                 batch_ref[(size_t) p * N + o] = (float) a;
