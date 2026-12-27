@@ -2,24 +2,24 @@
 
 Community-measured throughput runs on NVIDIA Ampere GPUs (`sm_86` and `sm_80`). All numbers below are real measured runs with GPU, driver, and flags recorded so results stay comparable across releases.
 
-## `v0.11.0` Multi-Model Suite — Single RTX 3090 (24 GB, `sm_86`)
+## `v0.11.0-ampere.4` Multi-Model Suite — Single RTX 3090 (24 GB, `sm_86`)
 
-Measured on `ampere-sm86` (`v0.11.0` + `#83` Muse Glimmer NVFP4 & `#85` single-card `sparse_down`), single NVIDIA GeForce RTX 3090 (400 W power limit, driver `595.112.07`, CUDA 13.5), AVX2 host with 61 GiB RAM:
+Measured on `sync/v0.11.0-ada.4` (`1067ee5a0`, synced through `v0.11.0-ada.4`), single NVIDIA GeForce RTX 3090 (400 W power limit, driver `595.112.07`, CUDA 13.5), AVX2 host with 61 GiB RAM:
 
 ```sh
-basalt-bench --model <pack.basalt> --gpu 0 -p 16384 -t conv,struct,prose --seed 1 -- --kv int8
+basalt-bench --model <pack.basalt> -p 16384 -t conv,struct,prose --seed 1 -- --kv int8
 ```
 
 | Model / Pack | Loaded | 16K Prefill | `conv` Decode | `struct` Decode | `prose` Decode | Accept (`conv` / `struct` / `prose`) | Draft Len (`conv` / `struct` / `prose`) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Muse-Glimmer-1.5-30B `NVFP4`** *(DFlash 2, 100% VRAM)* | 16.3 GiB | **1,122 t/s** | **127 t/s** | **649 t/s** | **85 t/s** | 21.1% / 96.8% / 11.9% | 14.87 / 32.31 / 14.95 |
-| **Qwen4-35B-A3B `NVFP4`** *(DFlash 2)* | 23.2 GiB | **4,012 t/s** | **250 t/s** | **512 t/s** | **205 t/s** | 64.6% / 94.2% / 58.7% | 2.51 / 6.78 / 1.47 |
-| **Qwen4-35B-A3B `UD-IQ3_XXS`** *(DFlash 2, 100% VRAM)* | 20.2 GiB | **4,522 t/s** | **256 t/s** | **476 t/s** | **225 t/s** | 66.1% / 95.0% / 63.0% | 2.40 / 6.81 / 1.74 |
-| **Qwen4-35B-A3B `UD-Q3_K_XL`** *(DFlash 2)* | 21.9 GiB | **6,459 t/s** | **254 t/s** | **465 t/s** | **209 t/s** | 66.0% / 95.0% / 59.4% | 2.43 / 6.81 / 1.54 |
-| **Qwen4-35B-A3B `UD-Q4_K_M`** *(DFlash 2, VRAM + RAM)* | 26.3 GiB | **4,132 t/s** | **206 t/s** | **396 t/s** | **187 t/s** | 68.3% / 93.3% / 62.9% | 2.45 / 6.77 / 1.88 |
-| **Mistral 5 Nano `MXFP4`** *(MTP, 24 GB VRAM + RAM + 5.2 GiB SSD)* | 46.8 GiB | **1,491 t/s** | **49 t/s** | **240 t/s** | **47 t/s** | 50.9% / 95.4% / 43.7% | 1.67 / 16.83 / 1.59 |
+| **Muse-Glimmer-1.5-30B `NVFP4`** *(DFlash 2, 100% VRAM)* | 16.3 GiB | **2,916 t/s** | **133 t/s** | **731 t/s** | **95 t/s** | 20.8% / 95.7% / 12.7% | 14.78 / 31.97 / 14.93 |
+| **Qwen4-35B-A3B `NVFP4`** *(DFlash 2)* | 23.2 GiB | **4,096 t/s** | **265 t/s** | **546 t/s** | **209 t/s** | 64.6% / 94.0% / 58.8% | 2.51 / 6.82 / 1.47 |
+| **Qwen4-35B-A3B `UD-IQ3_XXS`** *(DFlash 2, 100% VRAM)* | 20.2 GiB | **4,158 t/s** | **253 t/s** | **494 t/s** | **224 t/s** | 66.1% / 94.3% / 63.0% | 2.40 / 6.79 / 1.75 |
+| **Qwen4-35B-A3B `UD-Q3_K_XL`** *(DFlash 2)* | 21.9 GiB | **4,616 t/s** | **254 t/s** | **481 t/s** | **207 t/s** | 66.0% / 94.7% / 59.6% | 2.43 / 6.85 / 1.54 |
+| **Qwen4-35B-A3B `UD-Q4_K_M`** *(DFlash 2, VRAM + RAM)* | 26.3 GiB | **4,191 t/s** | **222 t/s** | **414 t/s** | **194 t/s** | 68.3% / 92.7% / 63.3% | 2.43 / 6.72 / 1.88 |
+| **Mistral 5 Nano `MXFP4`** *(MTP, 24 GB VRAM + RAM)* | 52.0 GiB | **2,451 t/s** | **111 t/s** | **321 t/s** | **124 t/s** | 50.5% / 95.5% / 54.1% | 1.50 / 17.02 / 1.28 |
 
-> Note: On the 61 GiB host above, Mistral 5 Nano spilled 5.2 GiB of cold experts to SSD. On machines with `>= 64 GiB` free RAM (no SSD spill), single-card RTX 3090 prefill and decode are substantially faster (see community runs below).
+> Note: On machines with `>= 64 GiB` free RAM and dedicated RTX 3090 VRAM (zero SSD spill), Mistral 5 Nano reaches `111 t/s` chat decode (`321 t/s` structured) and `2,451 t/s` 16K prefill cold (`3,500–4,483 t/s` with higher cache / warm decode; see community runs below).
 
 ## Qwen4-35B-A3B (`llama.cpp` vs. Basalt-Ampere) — Single RTX 3090 (24 GB, `sm_86`)
 
