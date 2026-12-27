@@ -200,6 +200,15 @@ class ServicePrompt:
             return False
         return self.dialect.none_effort
 
+    def opening(self, kwargs: dict, tools, force):
+        """What ends the prompt of a reply without thinking: the forced call's opening, else the dialect's own opening
+        of the answer (nothink_opening), else None. A request with thinking keeps `force` for run()."""
+        if force or kwargs.get("enable_thinking", True) is not False:
+            return force
+        if isinstance(tools, ToolsWithDeferred):
+            tools = tools.eager
+        return self.dialect.nothink_opening(tools) or None
+
     def minimal_off(self, kwargs: dict) -> dict:
         """`minimal` as thinking off, for a template without that level."""
         if kwargs.get("reasoning_effort") != "minimal" or self.dialect.minimal_effort:
@@ -220,6 +229,7 @@ class ServicePrompt:
         text around them as the reference processor's are. `force` (frontend.forced_call): with thinking off, the
         forced call's opening ends the prompt, as a generation reads it."""
         kwargs = self.thinking_kwargs(kwargs)
+        force = self.opening(kwargs, tools, force)
         prompt, plain, cuts = self.render_text(messages, tools, kwargs)
         if videos is not None:
             prompt, plain, cuts = self._splice_videos(prompt, plain, cuts, videos)
@@ -294,6 +304,7 @@ class ServicePrompt:
         connection may name as an image; without one, the remote policy."""
         self.embeddings.path = None
         kwargs = self.thinking_kwargs(kwargs)
+        force = self.opening(kwargs, tools, force)
         try:
             return self._prepare(messages, tools, kwargs, max_new, force, image_access or self.image_sources)
         except BaseException:
