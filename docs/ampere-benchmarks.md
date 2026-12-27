@@ -41,6 +41,15 @@ Community measurements on `ampere-sm86` (`dense_f16` + int8 MXFP4 expert path, z
 | RTX 3090 (390 W) | 580.196.07 / nvcc 13.5 | `-p 16384 --max-context 32768 --kv fp8 --spec 4 --vision --expert-cache 4900` | **4,483 t/s** (16K) | — | `@anttttti` |
 | RTX 3090 (300 W) | 620.85 | `--kv int8`, auto cache, ctx 262K | ~3,500–3,600 t/s | **127.3 t/s** (100K) / **123.5 t/s** (200K) | `@s1arsky` |
 
+## Windows 11 Single RTX 3090 (24 GB, `sm_86`) — Community Runs
+
+Measured on `v0.11.0-ampere.2` (`3c7a824a83`), single RTX 3090 (350 W power cap, driver `610.88`, CUDA 13.3/13.0), i5-12600KF (AVX2), 128 GiB RAM, Windows 11 IoT LTSC (`basalt-bench -p 16384 -t conv,struct,prose --seed 1`):
+
+| Model / Pack | Loaded | 16K Prefill | `conv` Decode | `struct` Decode | `prose` Decode | Accept (`conv` / `struct` / `prose`) | Contributor |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **Qwen3.8-Flash-Next 125B `NVFP4-DQ6_K`** *(`--kv int8 --spec 8 --ple-io direct`, 1M ctx)* | 78.4 GiB *(16.3 GiB VRAM + 57.5 GiB RAM + NVMe PLE)* | **2,817 t/s** | **76 t/s** | **126 t/s** | **77 t/s** | 67.9% / 98.1% / 65.7% | `@djaafer1975` (#133, #134) |
+| **Qwen4-35B-A3B abliterated `NVFP4`** *(`--kv int8 --ple-io ram --drafter mtp --spec 8 --vision dynamic`, 1M ctx)* | 47.5 GiB *(19.4 GiB VRAM, 100% resident)* | **8,235 t/s** | **226 t/s** | **430 t/s** | **211 t/s** | 68.1% / 94.5% / 59.2% | `@djaafer1975` (#134) |
+
 ## Submitting Your Ampere Run
 
 Have an RTX 3080, RTX 3090 (single or dual), RTX A4000 / A5000 / A6000, or A100 / A30 (`sm_80`)? Open a PR updating this page (or post in [Issues](https://github.com/dunkman/Basalt-Ampere/issues)) with:
