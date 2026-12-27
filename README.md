@@ -97,16 +97,20 @@ cmake --build build
 
 Then check the machine. `basalt doctor` names each missing piece (driver, GPU, cuBLAS, Python packages) in one line with
 its fix, and `basalt serve` runs the same checks before it starts. The Windows archive needs the CUDA 13 cuBLAS DLLs at
-run time: download a CUDA 13 `libcublas` zip from NVIDIA's redist folder
-(`https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/`, or `windows-arm64/` on Arm64)
-and copy `bin\x64\cublas64_13.dll` and `bin\x64\cublasLt64_13.dll` (`bin\arm64\` on Arm64) beside `basalt.exe` (or put
-that folder on `PATH`), or install the CUDA 13 toolkit; `doctor` names the cuBLAS DLL it could not load:
+run time (`cublas64_13.dll` and `cublasLt64_13.dll`) — either install the CUDA 13 toolkit, or run the bundled helper
+script from the unpacked Windows folder to fetch and SHA-256-verify them directly from NVIDIA's redistributable archive
+into `bin\`:
+
+```powershell
+.\tools\get-cublas.ps1
+.\bin\basalt.exe doctor
+```
+
+On Linux:
 
 ```sh
 bin/basalt doctor
 ```
-
-On Windows, run `.\bin\basalt.exe doctor` from PowerShell.
 
 If you serve from a config file, run `bin/basalt doctor --config basalt_config.json` with the same file.
 This checks the configured host, port and model paths. A bare `doctor` checks the default port 8080.
