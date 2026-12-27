@@ -69,7 +69,7 @@ Standardized cold runs with `basalt-bench -p 16384 -t conv,struct,prose --seed 1
 
 ## Quick start (Ampere `sm_86` / `sm_80`)
 
-Either unpack a prebuilt `sm_86` archive (Linux and Windows x64) from a
+Either unpack a prebuilt archive (`linux-x64` / `windows-x64` for `sm_86`, or `linux-x64-sm80` for A100/A30) from a
 [Basalt-Ampere release](https://github.com/dunkman/Basalt-Ampere/releases) and make the server's Python environment in its folder with
 [uv](https://docs.astral.sh/uv/getting-started/installation/):
 
