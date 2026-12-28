@@ -1,8 +1,13 @@
 # Basalt-Ampere (`sm_86` / `sm_80`) Benchmarks
 
+> [!NOTE]
+> **Legacy / Historical Snapshots & Custom Comparisons:** Standardized, CI-validated community runs now live in **[docs/ampere-community.md](ampere-community.md)** (`docs/ampere-community/runs/`). The tables on this page are **legacy manual snapshots** recorded before `basalt-bench --community` was enabled for Ampere, or custom-flag / third-party engine (`llama.cpp`) comparisons kept for historical reference.
+
 Community-measured throughput runs on NVIDIA Ampere GPUs (`sm_86` and `sm_80`). All numbers below are real measured runs with GPU, driver, and flags recorded so results stay comparable across releases.
 
 ## `v0.11.0-ampere.4` Multi-Model Suite — Single RTX 3090 (24 GB, `sm_86`)
+
+*Legacy manual snapshot — recorded with custom `-p 16384` flags prior to standardized `basalt-bench --community` runs.*
 
 Measured on `sync/v0.11.0-ada.4` (`1067ee5a0`, synced through `v0.11.0-ada.4`), single NVIDIA GeForce RTX 3090 (400 W power limit, driver `595.112.07`, CUDA 13.5), AVX2 host with 61 GiB RAM:
 
@@ -23,6 +28,8 @@ basalt-bench --model <pack.basalt> -p 16384 -t conv,struct,prose --seed 1 -- --k
 
 ## Qwen4-35B-A3B (`llama.cpp` vs. Basalt-Ampere) — Single RTX 3090 (24 GB, `sm_86`)
 
+*Legacy engine comparison snapshot — custom 65K context setup comparing `llama.cpp` vs. Basalt-Ampere.*
+
 65K context; Basalt-Ampere ran with DFlash 2 and `--vision dynamic`, while `llama.cpp` ran with MTP n2 and no mmproj loaded.
 
 | Quant | Engine | Decode Avg | Think Decode | Peak Coding | Prefill (1K / 23K) | 4-Stream Conc. | Vision | VRAM / RAM |
@@ -34,6 +41,8 @@ basalt-bench --model <pack.basalt> -p 16384 -t conv,struct,prose --seed 1 -- --k
 
 ## Mistral 5 Nano — High-RAM Single RTX 3090 Community Runs
 
+*Legacy manual snapshot — custom-flag community runs recorded prior to standardized `basalt-bench --community` runs.*
+
 Community measurements on `ampere-sm86` (`dense_f16` + int8 MXFP4 expert path, zero SSD spill):
 
 | GPU / Power Cap | Driver / CUDA | Setup | Prefill | Warm Decode | Contributor |
@@ -42,6 +51,8 @@ Community measurements on `ampere-sm86` (`dense_f16` + int8 MXFP4 expert path, z
 | RTX 3090 (300 W) | 620.85 | `--kv int8`, auto cache, ctx 262K | ~3,500–3,600 t/s | **127.3 t/s** (100K) / **123.5 t/s** (200K) | `@s1arsky` |
 
 ## Windows 11 Single RTX 3090 (24 GB, `sm_86`) — Community Runs
+
+*Legacy manual snapshot — custom-flag (1M context) community runs recorded prior to standardized `basalt-bench --community` runs.*
 
 Measured on `v0.11.0-ampere.2` (`3c7a824a83`) and `v0.11.0-ampere.4` (`f81bbd5e3f`), single RTX 3090 (350 W power cap, driver `610.88`, CUDA 13.3/13.0), i5-12600KF (AVX2), 128 GiB RAM, Windows 11 IoT LTSC (`basalt-bench -p 16384 -t conv,struct,prose --seed 1`); full verification in [Discussion #139](https://github.com/dunkman/Basalt-Ampere/discussions/139):
 
