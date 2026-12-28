@@ -5,21 +5,23 @@
 
 Community-measured throughput runs on NVIDIA Ampere GPUs (`sm_86` and `sm_80`). All numbers below are real measured runs with GPU, driver, and flags recorded so results stay comparable across releases.
 
-## Qwen4-35B-A3B (`Strata 0.1.94` vs. `Basalt-Ampere`) — Single RTX 3090 (24 GB, `sm_86`, 2026-12-28)
+## Qwen4-35B-A3B (`llama.cpp` vs. `Strata 0.1.94` vs. `Basalt-Ampere`) — Single RTX 3090 (24 GB, `sm_86`, 2026-12-28)
 
-*Dated engine comparison snapshot (2026-12-28) — exact same `community-1` pre-tokenized fixtures (`conv`, `struct`, `prose`, cold 16K and 64K prefill), fresh process per phase, `--kv int8`, single NVIDIA GeForce RTX 3090 (400 W power limit, PCIe 4.0 x4, H2D 6.7 GB/s, driver `595.112.07`, CUDA 13.5), Intel Core i7-13700 (AVX2, 16 cores), 62 GiB RAM (~80.5 GB/s), Linux.*
+*Dated 3-way engine comparison snapshot (2026-12-28) — exact same `community-1` pre-tokenized fixtures (`conv`, `struct`, `prose`, cold 16K and 64K prefill), fresh process per phase, 8-bit KV cache (`--kv int8` / `-ctk q8_0 -ctv q8_0`), single NVIDIA GeForce RTX 3090 (400 W power limit, PCIe 4.0 x4, H2D 6.7 GB/s, driver `595.112.07`), Intel Core i7-13700 (AVX2, 16 cores), 62 GiB RAM (~80.5 GB/s), Linux.*
 
-- **Strata `0.1.94` (`v0.2.42`, `strata-q4-lite`):** `Qwen4-35B-A3B-Ultra.strata` (Q4S) + `Qwen4-35B-A3B-PLE-Q8_0.gguf` + `Qwen4-35B-A3B-MTP.strata` (`--prefill auto --spec 4 --spec-min-p 0.5 --kv int8 --max-context 66661 --ple-io direct`, calibrated expert profile, 31 `sm_86` perf switches on by default).
-- **Basalt-Ampere (`0.11.0`, commit `5eb1fca75b`):** Standard `basalt-bench --community` runs (`--gpu 0 --max-context 66661 --kv int8`, DFlash 2 drafter built into each `.basalt` pack, zero SSD spill; exact JSON rows in [docs/ampere-community/runs/qwen4-35b-a3b/](ampere-community/runs/qwen4-35b-a3b/)).
+- **`llama.cpp` `b13656` (`4ceeb58`, CUDA 12.8 Unsloth build):** `Qwen4-35B-A3B-UD-Q4_K_M` GGUF + `mtp-Qwen4-35B-A3B-Q8_0.gguf` (`--fit on --fit-ctx 66661 -fa on -ctk q8_0 -ctv q8_0 -b 4096 -ub 2048 --parallel 1 -c 66661 -t 16 -lm mmap --lazy-mode on --spec-type draft-mtp --spec-draft-n-max 2`, 23.3 GiB VRAM + RAM offload).
+- **Strata `0.1.94` (`v0.2.42`, `strata-q4-lite`, CUDA 13.0):** `Qwen4-35B-A3B-Ultra.strata` (Q4S) + `Qwen4-35B-A3B-PLE-Q8_0.gguf` + `Qwen4-35B-A3B-MTP.strata` (`--prefill auto --spec 4 --spec-min-p 0.5 --kv int8 --max-context 66661 --ple-io direct`, calibrated expert profile, 31 `sm_86` perf switches on by default).
+- **Basalt-Ampere (`0.11.0`, commit `5eb1fca75b`, CUDA 13.5):** Standard `basalt-bench --community` runs (`--gpu 0 --max-context 66661 --kv int8`, DFlash 2 drafter built into each `.basalt` pack, zero SSD spill; exact JSON rows in [docs/ampere-community/runs/qwen4-35b-a3b/](ampere-community/runs/qwen4-35b-a3b/)).
 
 | Engine & Pack | Drafter | 16K Prefill | 64K Prefill | `conv` Decode | `struct` Decode | `prose` Decode | Agg Decode |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **Strata `0.1.94` — `Ultra` Q4S** *(`--ple-io direct`, default)* | MTP (`--spec 4`) | 3,538 t/s | 4,900 t/s | 140.0 t/s | 188.3 t/s | 82.6 t/s | 157.8 t/s |
-| **Basalt-Ampere `5eb1fca75b` — `UD-Q4_K_M`** *(`Q4_K`, VRAM + RAM)* | DFlash 2 | 3,366 t/s | 4,926 t/s | **204.2 t/s** (+46%) | **421.4 t/s** (2.24×) | **176.6 t/s** (2.14×) | **329.1 t/s** (2.09×) |
-| **Basalt-Ampere `5eb1fca75b` — `STQ-4.000bpw-24GB`** *(`STQ_P1_N64`)* | DFlash 2 | 3,491 t/s | **6,462 t/s** (+32%) | **279.6 t/s** (2.00×) | **562.1 t/s** (2.99×) | **221.6 t/s** (2.68×) | **439.3 t/s** (2.78×) |
-| **Basalt-Ampere `5eb1fca75b` — `NVFP4`** | DFlash 2 | **3,749 t/s** (+6%) | **7,220 t/s** (+47%) | **278.5 t/s** (1.99×) | **544.7 t/s** (2.89×) | **202.9 t/s** (2.46×) | **423.5 t/s** (2.68×) |
+| **`llama.cpp` `b13656` — `UD-Q4_K_M`** *(`--fit on`, `-ctk/v q8_0`)* | MTP (`n=2`) | 2,718 t/s | 2,701 t/s | 120.5 t/s | 181.5 t/s | 106.9 t/s | 160.3 t/s |
+| **Strata `0.1.94` — `Ultra` Q4S** *(`--ple-io direct`, default)* | MTP (`--spec 4`) | 3,538 t/s (+30%) | 4,900 t/s (+81%) | 140.0 t/s (+16%) | 188.3 t/s (+4%) | 82.6 t/s | 157.8 t/s |
+| **Basalt-Ampere `5eb1fca75b` — `UD-Q4_K_M`** *(`Q4_K`, VRAM + RAM)* | DFlash 2 | 3,366 t/s (+24%) | 4,926 t/s (+82%) | **204.2 t/s** (1.69×) | **421.4 t/s** (2.32×) | **176.6 t/s** (1.65×) | **329.1 t/s** (2.05×) |
+| **Basalt-Ampere `5eb1fca75b` — `STQ-4.000bpw-24GB`** *(`STQ_P1_N64`)* | DFlash 2 | 3,491 t/s (+28%) | **6,462 t/s** (2.39×) | **279.6 t/s** (2.32×) | **562.1 t/s** (3.10×) | **221.6 t/s** (2.07×) | **439.3 t/s** (2.74×) |
+| **Basalt-Ampere `5eb1fca75b` — `NVFP4`** | DFlash 2 | **3,749 t/s** (+38%) | **7,220 t/s** (2.67×) | **278.5 t/s** (2.31×) | **544.7 t/s** (3.00×) | **202.9 t/s** (1.90×) | **423.5 t/s** (2.64×) |
 
-> Note: Strata `0.1.94` was also tested with `--ple-io ram` on this 62 GiB host, which ran slower (`3,205 t/s` 16K, `4,142 t/s` 64K, `136.3 t/s` agg decode) because locking the 21 GiB PLE table in RAM leaves less room for the expert arena; its faster default (`--ple-io direct`) is shown above. Both engines ran their respective default drafters (MTP on Strata Ultra vs. DFlash 2 on Basalt-Ampere packs).
+> Note: Speedup multipliers are relative to the `llama.cpp b13656` baseline row (`UD-Q4_K_M` + MTP n2). Strata `0.1.94` was also tested with `--ple-io ram` on this 62 GiB host, which ran slower (`3,205 t/s` 16K, `4,142 t/s` 64K, `136.3 t/s` agg decode) because locking the 21 GiB PLE table in RAM leaves less room for the expert arena; its faster default (`--ple-io direct`) is shown above. Each engine ran its respective default/recommended drafter (MTP on `llama.cpp` and Strata Ultra vs. DFlash 2 on Basalt-Ampere packs).
 
 ## `v0.11.0-ampere.4` Multi-Model Suite — Single RTX 3090 (24 GB, `sm_86`)
 
