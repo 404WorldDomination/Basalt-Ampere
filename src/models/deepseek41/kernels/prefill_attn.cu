@@ -44,8 +44,8 @@ using mqa_tc::ldsm4;
 using mqa_tc::ldsm4t;
 using mqa_tc::mma16816_hacc;
 
-// Keys per MMA tile. 64 (was 32) doubles the key span a warp owns in QK^T, so a Q fragment loaded with one
-// ldmatrix.x4 feeds more MMA: 34 -> 22 ldmatrix.x4 per warp per 32 keys (-35% shared-memory wavefronts).
+// Keys per MMA tile. A wider tile gives each warp a longer key span in QK^T, so one ldmatrix.x4 of a Q fragment
+// feeds more MMA and the tile spends fewer shared-memory wavefronts per key.
 #ifndef R3D_MMA_CELLS
 #define R3D_MMA_CELLS 64
 #endif

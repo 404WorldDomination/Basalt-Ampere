@@ -1,8 +1,8 @@
-// src/models/deepseek41/kernels/attn_index_tc.cuh - the Ampere (sm_80) tensor-core indexer scorer: the
-// idx_score_mma_kernel that replaces the LDS-bound scalar loop of idx_score_kernel for the Fp16 index-key cache, and
-// its host-side dispatcher.  Structure and numerics follow build_attention41 of the llama.cpp DeepSeek-V4.1 support
-// (src/models/deepseek41.cpp), the fragment mapping follows the Blackwell MXFP4 scorer of attn_index_score.cuh and the
-// INT8 scorer of attn_index_score_i8.cuh.
+// src/models/deepseek41/kernels/attn_index_tc.cuh - the tensor-core indexer scorer: the idx_score_mma_kernel that
+// replaces the LDS-bound scalar loop of idx_score_kernel for the Fp16 index-key cache, and its host-side dispatcher.
+// Structure and numerics follow build_attention41 of the llama.cpp DeepSeek-V4.1 support
+// (src/models/deepseek41.cpp), the fragment mapping follows the MXFP4 scorer of attn_index_score.cuh and the INT8
+// scorer of attn_index_score_i8.cuh.
 // MIT License
 // Copyright (c) 2023-2026 The ggml authors
 //
