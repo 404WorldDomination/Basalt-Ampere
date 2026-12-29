@@ -2,6 +2,8 @@
 // normalized 256-point Hadamard transform the keys are turned by.  Device inlines only.
 #pragma once
 
+#include "basalt/kernels/e4m3.cuh"
+
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
@@ -59,7 +61,7 @@ __device__ __forceinline__ uint32_t kv4_group_code(float v, float s) {
 // Eight values from four code bytes (value 2i in byte i's low nibble) and their group's scale byte, as fp16: each code
 // times its E4M3 scale is exact in fp16 (no rounding).
 __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_byte) {
-    const unsigned short sh = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) scale_byte, __NV_E4M3).x;
+    const unsigned short sh = __half_as_ushort(__low2half(e4m3x2_f16x2(scale_byte)));
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     const unsigned sc2 = (unsigned) sh | ((unsigned) sh << 16);
     uint4 out;
