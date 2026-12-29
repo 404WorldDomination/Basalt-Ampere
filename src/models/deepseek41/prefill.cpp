@@ -310,6 +310,7 @@ public:
         }
         const auto make_dims = [&](int lexp, int lrows, int bufs, int stage_bufs) {
             prefill::PeerShare::Dims d;
+            d.log_area = "basalt deepseek41";
             d.n_embd = g_.n_embd;
             d.n_ff = g_.n_ff_exp;
             d.launch_experts = lexp;

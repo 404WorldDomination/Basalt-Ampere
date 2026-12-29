@@ -149,7 +149,7 @@ struct PeerShare::Impl {
             cudaEventElapsedTime(&e, prev_.c1, prev_.d0) != cudaSuccess ||
             cudaEventElapsedTime(&h, prev_.h0, prev_.h1) != cudaSuccess) { (void) cudaGetLastError(); }
         else
-            basalt::log::info("basalt deepseek41", "PEERPROF n=%d quant=%.1f in=%.1f compute=%.1f d2h=%.1f h2d=%.1f",
+            basalt::log::info(d.log_area, "PEERPROF n=%d quant=%.1f in=%.1f compute=%.1f d2h=%.1f h2d=%.1f",
                               prev_.n, q, i, c, e, h);
         cudaEvent_t* all[8] = {&prev_.q0, &prev_.q1, &prev_.i0, &prev_.i1, &prev_.c1, &prev_.d0, &prev_.h0, &prev_.h1};
         for (cudaEvent_t* ev : all)
