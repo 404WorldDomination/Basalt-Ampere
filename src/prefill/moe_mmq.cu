@@ -1,6 +1,8 @@
 // src/prefill/moe_mmq.cu - see include/basalt/prefill/moe_mmq.hpp.  llama.cpp's MMQ (ggml-cuda, MIT) lives in
 // src/prefill/mmq/; mmq_host.cu supplies the host symbols it references.
 #include "moe_mxfp4_i8.hpp"
+#include "moe_mxfp4_i8_v2.hpp"
+#include <unistd.h>
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 
@@ -8,11 +10,27 @@
 #include "mmq/quantize.cuh"
 
 #include <cstdio>
+#include <vector>
+#include <cmath>
 #include <cstdlib>
 #include <type_traits>
 #include "basalt/log.hpp"
 
 namespace basalt::prefill::mmq {
+
+namespace {
+// the S7 gate, read once: BASALT_INT8_MMA wins; else the toggle file (a service restart cannot set env without a
+// unit edit, and the unit stays untouched); the choice is logged once so the golden run records which path ran.
+bool int8_mma_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_INT8_MMA");
+        if (e != nullptr && *e != 0) return std::atoi(e) != 0;
+        return access("/home/g/basalt_opt/int8_on", F_OK) == 0;
+    }();
+    return on;
+}
+}  // namespace
+
 namespace {
 
 void ck(cudaError_t e, const char* what) {
@@ -331,6 +349,12 @@ void Context::run(const Product& p, void* stream) {
         m.ld_dst = p.ld_dst;
         mxfp8::run(m, stream);
         return;
+    }
+    // S7 (experimental): the int8 tensor-core path for row-major MXFP4 tiles. BASALT_INT8_MMA=1 in the environment
+    // or the file /home/g/basalt_opt/int8_on switches it on; colmajor weights and the squared ReLU stay with mxfp4_run.
+    if (int8_mma_enabled() && p.type == GGML_TYPE_MXFP4 && !p.colmajor_w4 && !p.relu2_q8 && mxfp4_v2_fits(p)) {
+        mxfp4_v2_run(p, stream);
+        return ck(cudaGetLastError(), "mxfp4 int8 v2");
     }
     // from sm_89 on only the squared ReLU epilogue comes here: MMQ's tiles are faster on sm_89 (later ones not measured)
     if (p.type == GGML_TYPE_MXFP4 && (p.colmajor_w4 || BASALT_CUDA_CC < 89 || p.relu2_q8) && mxfp4_fits(p)) {
