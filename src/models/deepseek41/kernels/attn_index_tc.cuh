@@ -540,13 +540,18 @@ bool launch_idx_score_mma(dim3 g, cudaStream_t s, const float* iq, const float* 
     constexpr size_t kSmem = mma_smem_bytes<Format, SplitQ>();
     static_assert(kSmem <= 49152, "the Ampere indexer tile must fit the default 48 KB of dynamic shared memory");
     auto kfn = idx_score_mma_kernel<Format, T, SplitQ>;
-    static const bool carveout = cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout, 100)
-                                 == cudaSuccess;
+    static const bool carveout = [&kfn] {
+        const bool ok = cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout, 100) == cudaSuccess;
+        if (!ok) (void) cudaGetLastError();   // a refused setup is consumed: the scalar fallback must not be blamed
+        return ok;
+    }();
     if (!carveout) return false;   // a refused carveout goes to the scalar scorer rather than a silent mislaunch
-    cudaGetLastError();   // clear anything an earlier op left behind: the peek below must see only this launch
+    cudaGetLastError();   // clear anything an earlier op left behind: the check below must see only this launch
     kfn<<<g, kMmaThreads, kSmem, s>>>(iq, iw, pos, n_tokens, ik, n_comp, ratio, block_size, blk_ok, blk_ld, w_scale,
                                       scores);
-    return cudaPeekAtLastError() == cudaSuccess;   // a refused launch falls back to the scalar scorer
+    // a refused launch falls back to the scalar scorer, and the rejection is consumed so the fallback's own error
+    // check sees only its work; a sticky execution failure returns from every later call all the same
+    return cudaGetLastError() == cudaSuccess;
 }
 
 // Grid width for the mma grid: wall time ~ ceil(gx*gy/blocks_resident) * ceil(n_tiles/gx) - the x extent should
