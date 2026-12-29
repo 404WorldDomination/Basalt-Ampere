@@ -51,24 +51,21 @@ using mqa_tc::mma16816_hacc;
 #endif
 constexpr int kMmaCells = R3D_MMA_CELLS;
 constexpr int kLd = kAttnHeadDim + 8;   // 520 halves (zero bank conflicts for ldmatrix)
-constexpr int kPLd = kMmaCells + 8;     // 72 halves (zero bank conflicts for ldmatrix as well)
 constexpr int kBlockHeads = 32;         // 2 blocks of 32 heads = 64 heads total
 constexpr int kThreads = 512;           // 16 warps/block (4 warps/sub-core)
 
 // Warp layout of QK^T: 16 warps = 2 head-row groups x kDimGroups head-dim groups x kKeyGroups key groups.
-// kKeysPerWarp/kKeysPerLane follow from the tile, kRowSub is the number of 32-row loads that fill one tile.
+// The tile-bound layout (kPLd, kKeysPerWarp, kKeysPerLane, kRowSub) follows from the tile and lives in the kernel,
+// which is instantiated once per tile.
 constexpr int kWarps = kThreads / 32;                    // 16
 #ifndef R3D_DIM_GROUPS
 #define R3D_DIM_GROUPS 4
 #endif
 constexpr int kDimGroups = R3D_DIM_GROUPS;                            // head-dim groups of QK^T across the warps
 constexpr int kKeyGroups = kWarps / (2 * kDimGroups);    // key groups of QK^T (the 2 is the head-row groups)
-constexpr int kKeysPerWarp = kMmaCells / kKeyGroups;     // keys one warp owns -> its A-fragment reuse factor
+constexpr int kKeysPerWarp = kMmaCells / kKeyGroups;     // keys one warp owns with the default tile (asserts)
 constexpr int kDimsPerWarp = kAttnHeadDim / kDimGroups;  // head dims one warp reduces in QK^T
 constexpr int kKkIters = kDimsPerWarp / 32;              // MMA k-steps of 32 dims per warp
-constexpr int kKeyTiles = kKeysPerWarp / 8;              // mma n-tiles (8 keys) per warp
-constexpr int kKeysPerLane = kMmaCells / 32;             // keys per lane in the softmax
-constexpr int kRowSub = kMmaCells / 32;                  // passes of 32 key rows that fill one tile
 
 // The dynamic smem one tile needs. The wide default is 139,776 B, past the 101,376-B per-block opt-in of sm_86 and
 // sm_89, so launch_fused() gives such cards the 32-key tile (87,936 B): the key tile the kernel shipped with.
