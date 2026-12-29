@@ -242,7 +242,10 @@ static int run_case(int M, int N, int K, int E, int seed, bool uni, char iso, bo
     p.ld_dst = N;
 
     if (dump) {
-        const size_t dbsz = 150000;
+        // the kernel's step-0 dump is exactly its decoded codes and its weight scales: 128x128 int8 codes, then the
+        // 4x128 FP32 scales row-major, row r's four 32-column scales at r * 4 + k (src/prefill/moe_mxfp4_i8_v2.cu).
+        const size_t kCodes = 128 * 128, kScales = 4 * 128 * 4;
+        const size_t dbsz = kCodes + kScales;
         uint8_t* ddbg; cudaMalloc(&ddbg, dbsz);
         mxfp4_v2_dbg(p, 0, ddbg);
         cudaDeviceSynchronize(); gpu_err("dbg");
@@ -258,11 +261,12 @@ static int run_case(int M, int N, int K, int E, int seed, bool uni, char iso, bo
                 const int8_t got = (int8_t) db[off];
                 if (got != want) { ++bad; ++badr[r & 7]; ++badc[col / 16]; if (shown++ < 4) printf("codes r=%d col=%d got %d want %d\n", r, col, got, want); }
             }
-        for (int k = 0; k < 4; ++k)
-            for (int r = 0; r < 128; ++r) {
+        int bad_sb = 0;
+        for (int r = 0; r < 128; ++r)
+            for (int k = 0; k < 4; ++k) {
                 const float want = ldexpf(1.f, (int) SB[(size_t) r * KB + k] - 128);
-                const float got = reinterpret_cast<const float*>(db.data() + 16384)[k * 128 + r];
-                if (got != want && shown++ < 24) printf("sb k=%d r=%d got %g want %g\n", k, r, got, want);
+                const float got = reinterpret_cast<const float*>(db.data() + kCodes)[r * 4 + k];
+                if (got != want) { ++bad_sb; if (shown++ < 24) printf("sb r=%d k=%d got %g want %g\n", r, k, got, want); }
             }
         printf("bad by r%%8:"); for (int i = 0; i < 8; ++i) printf(" %d", badr[i]); printf("\nbad by chunk:"); for (int i = 0; i < 8; ++i) printf(" %d", badc[i]); printf("\n");
         for (int rr = 0; rr < 6; ++rr) {
@@ -275,57 +279,9 @@ static int run_case(int M, int N, int K, int E, int seed, bool uni, char iso, bo
             for (int c = 0; c < 16; ++c) printf("%02x ", Bn[c]);
             printf("\n");
         }
-        for (int rr = 1; rr <= 1; ++rr) {
-            const uint32_t* vr = reinterpret_cast<const uint32_t*>(db.data() + 70000);
-            printf("vlo/vhi r=%d gp0: ", rr);
-            for (int i = 0; i < 4; ++i) printf(" %08x", vr[(2 * rr) * 8 + i]);
-            const uint32_t* wd = reinterpret_cast<const uint32_t*>(db.data() + 50000);
-            printf("words r=%d gp0:", rr);
-            for (int j = 0; j < 4; ++j) printf(" %08x", wd[(2 * rr) * 16 + j]);
-            printf("  expect:");
-            for (int j = 0; j < 4; ++j) { uint32_t x = 0; for (int b = 3; b >= 0; --b) x = x * 256 + W[(size_t) rr * KB * 17 + 1 + 4 * j + b]; printf(" %08x", x); }
-            printf("\n");
-        }
-        for (int rr = 1; rr <= 3; rr += 2) {
-            printf("H r=%d h0: ", rr);
-            for (int i = 0; i < 11; ++i) printf("%02x", db[20000 + (2 * rr) * 44 + i]);
-            printf(" | row bytes: ");
-            for (int i = 0; i < 44; ++i) printf("%02x", W[(size_t) rr * KB * 17 + i] ? W[(size_t) rr * KB * 17 + i] : 0);
-            printf("\n");
-        }
-        const uint32_t* af = reinterpret_cast<const uint32_t*>(db.data() + 90000);
-        const uint32_t* af2 = reinterpret_cast<const uint32_t*>(db.data() + 120000);
-        int afbad = 0, afshown = 0;
-        for (int rt = 0; rt < 4; ++rt)
-            for (int k32 = 0; k32 < 4; ++k32)
-                for (int t = 0; t < 256; ++t) {
-                    const int wq = t >> 5, wm = wq >> 2, g = (t & 31) >> 2, tig = t & 3;
-                    const int tok = wm * 64 + rt * 16 + g;
-                    for (int q = 0; q < 4; ++q) {
-                        const int row = tok + (q == 1 || q == 3 ? 8 : 0), koff = k32 * 32 + (q >= 2 ? 16 : 0) + tig * 4;
-                        const uint32_t want = (uint8_t) A[(size_t) row * K + koff] | ((uint32_t) (uint8_t) A[(size_t) row * K + koff + 1] << 8) |
-                                              ((uint32_t) (uint8_t) A[(size_t) row * K + koff + 2] << 16) | ((uint32_t) (uint8_t) A[(size_t) row * K + koff + 3] << 24);
-                        if (af[(rt * 4 + k32) * 256 + t * 4 + q] != want) {
-                            ++afbad;
-                            if (afshown++ < 8) {
-                                int fr = -1, fc = -1;
-                                const uint32_t gv = af[(rt * 4 + k32) * 256 + t * 4 + q];
-                                for (int rr = 0; rr < M && fc < 0; ++rr)
-                                    for (int cc = 0; cc + 3 < K; ++cc)
-                                        if ((uint8_t) A[(size_t) rr * K + cc] == (uint8_t) gv && (uint8_t) A[(size_t) rr * K + cc + 1] == (uint8_t) (gv >> 8) &&
-                                            (uint8_t) A[(size_t) rr * K + cc + 2] == (uint8_t) (gv >> 16) && (uint8_t) A[(size_t) rr * K + cc + 3] == (uint8_t) (gv >> 24)) {
-                                            fr = rr; fc = cc; break;
-                                        }
-                                printf("af rt=%d k32=%d t=%d q=%d got %08x want %08x found A[%d][%d]\n", rt, k32, t, q,
-                                                      af[(rt * 4 + k32) * 256 + t * 4 + q], want, fr, fc); }
-                            if (af2[(rt * 4 + k32) * 256 + t * 4 + q] != af[(rt * 4 + k32) * 256 + t * 4 + q] && afshown < 20)
-                                printf("REGDIFF rt=%d k32=%d t=%d q=%d reg %08x raw %08x\n", rt, k32, t, q,
-                                       af[(rt * 4 + k32) * 256 + t * 4 + q], af2[(rt * 4 + k32) * 256 + t * 4 + q]);
-                        }
-                    }
-                }
-        printf("af mismatches: %d / %d\ncodes mismatches: %d / %d\n", afbad, 4 * 4 * 256 * 4, bad, 128 * 128);
-        return bad ? 1 : 0;
+        printf("codes mismatches: %d / %d\nscales mismatches: %d / %d\n", bad, 128 * 128, bad_sb, 4 * 128);
+        cudaFree(ddbg);
+        return (bad || bad_sb) ? 1 : 0;
     }
 
     if (bench) {   // bench: v2 vs production mxfp4_run
