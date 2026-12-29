@@ -932,6 +932,13 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
 }
 
 void PrefillFfnImpl::set_split_share(prefill::PeerShare* share, const prefill::ShareRates& rates) {
+    if (!share && pending_.share) {
+        // A plan that never reached routed() still holds the peer work of the helper being detached: join and drop it
+        // here, while the pointer is still alive (close_split_shares syncs the streams just before this call).
+        pending_.active = false;
+        pending_.first.active = false;
+        pending_.share.reset();
+    }
     split_share_ = share;
     split_rates_ = rates;
 }
