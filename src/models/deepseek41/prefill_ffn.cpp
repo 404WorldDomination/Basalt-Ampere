@@ -518,19 +518,16 @@ bool PrefillFfnImpl::plan_routed(int il, int T, const int32_t* ids, const float*
             for (int q = 0; q < nb; ++q) {
                 uint8_t* dst = B.blobs + stride * (size_t) q;
                 const core::ExpertTier::Source& src = srcs[(size_t) q];
-                if (src.dev && zero_copy) {
+                if (src.dev) {
                     B.h_w_gu[q] = src.dev;
                     B.h_w_dn[q] = src.dev + L.down_off;
                     continue;
-                } else if (src.dev) {
-                    if (!stage_ok(cudaMemcpyAsync(dst, src.dev, L.bytes, cudaMemcpyDeviceToDevice, copy_), err)) return false;
-                } else {
-                    if (!stage_ok(cudaMemcpyAsync(dst, src.pinned, L.down_off, cudaMemcpyHostToDevice, copy_), err)) return false;
                 }
+                if (!stage_ok(cudaMemcpyAsync(dst, src.pinned, L.down_off, cudaMemcpyHostToDevice, copy_), err)) return false;
                 B.h_w_gu[q] = dst;
                 B.h_w_dn[q] = dst + L.down_off;
             }
-            if (zero_copy) {
+            {
                 const size_t bytes = (size_t) nb * sizeof(void*);
                 if (!stage_ok(cudaMemcpyAsync(B.w_gu, B.h_w_gu, bytes, cudaMemcpyHostToDevice, copy_), err) ||
                     !stage_ok(cudaMemcpyAsync(B.w_dn, B.h_w_dn, bytes, cudaMemcpyHostToDevice, copy_), err)) return false;
