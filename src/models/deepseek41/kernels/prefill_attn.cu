@@ -42,15 +42,40 @@ using mqa_tc::ldsm4;
 using mqa_tc::ldsm4t;
 using mqa_tc::mma16816_hacc;
 
-constexpr int kMmaCells = 32;
+// Keys per MMA tile. 64 (was 32) doubles the key span a warp owns in QK^T, so a Q fragment loaded with one
+// ldmatrix.x4 feeds more MMA: 34 -> 22 ldmatrix.x4 per warp per 32 keys (-35% shared-memory wavefronts).
+#ifndef R3D_MMA_CELLS
+#define R3D_MMA_CELLS 64
+#endif
+constexpr int kMmaCells = R3D_MMA_CELLS;
 constexpr int kLd = kAttnHeadDim + 8;   // 520 halves (zero bank conflicts for ldmatrix)
-constexpr int kPLd = kMmaCells + 8;     // 40 halves
+constexpr int kPLd = kMmaCells + 8;     // 72 halves (zero bank conflicts for ldmatrix as well)
 constexpr int kBlockHeads = 32;         // 2 blocks of 32 heads = 64 heads total
 constexpr int kThreads = 512;           // 16 warps/block (4 warps/sub-core)
 
+// Warp layout of QK^T: 16 warps = 2 head-row groups x kDimGroups head-dim groups x kKeyGroups key groups.
+// kKeysPerWarp/kKeysPerLane follow from the tile, kRowSub is the number of 32-row loads that fill one tile.
+constexpr int kWarps = kThreads / 32;                    // 16
+#ifndef R3D_DIM_GROUPS
+#define R3D_DIM_GROUPS 4
+#endif
+constexpr int kDimGroups = R3D_DIM_GROUPS;                            // head-dim groups of QK^T across the warps
+constexpr int kKeyGroups = kWarps / (2 * kDimGroups);    // key groups of QK^T (the 2 is the head-row groups)
+constexpr int kKeysPerWarp = kMmaCells / kKeyGroups;     // keys one warp owns -> its A-fragment reuse factor
+constexpr int kDimsPerWarp = kAttnHeadDim / kDimGroups;  // head dims one warp reduces in QK^T
+constexpr int kKkIters = kDimsPerWarp / 32;              // MMA k-steps of 32 dims per warp
+constexpr int kKeyTiles = kKeysPerWarp / 8;              // mma n-tiles (8 keys) per warp
+constexpr int kKeysPerLane = kMmaCells / 32;             // keys per lane in the softmax
+constexpr int kRowSub = kMmaCells / 32;                  // passes of 32 key rows that fill one tile
+
 constexpr size_t kSmemBytes = (size_t) (kBlockHeads * kLd + kMmaCells * kLd + kBlockHeads * kPLd) * 2 +
-                              (2 * (size_t) kBlockHeads * kMmaCells + 2 * kBlockHeads) * sizeof(float) +
+                              (kDimGroups * (size_t) kBlockHeads * kMmaCells + 2 * kBlockHeads) * sizeof(float) +
                               kMmaCells * sizeof(int);
+
+static_assert(kWarps % (2 * kDimGroups) == 0, "QK^T warp layout must cover all warps");
+static_assert(kMmaCells % kKeyGroups == 0 && kKeysPerWarp % 8 == 0, "keys per warp must split the tile into n-tiles");
+static_assert(kMmaCells % 32 == 0 && kAttnHeadDim % kDimGroups == 0, "tile/softmax layout");
+static_assert(kSmemBytes <= 163u * 1024u, "dynamic shared memory exceeds the sm_80 per-block limit");
 
 __device__ __forceinline__ void rotate_pair(float& x0, float& x1, float pos, float step, float mscale, bool inverse) {
     float s, c;
@@ -68,8 +93,8 @@ __device__ __forceinline__ void rotate_pair(float& x0, float& x1, float pos, flo
 // - 2 blocks per token (32 heads/block, 16 warps = 512 threads): eliminates o_part global write/read, mqa_tc_merge,
 //   and redundant Q reloads (1x Q load instead of 10x).
 // - 16 threads/key coalesced 128-bit loads directly from FP8 window (528 B) and FP4 compressed (288 B) rows.
-// - 2x-rate FP16-accumulate MMA (mma.m16n8k16.f16.f16.f16.f16) flushed to FP32 per 32-dim pair (QK^T) and per 32-key
-//   tile (PV), hardware __expf softmax, and fused in-register inverse RoPE on dims 448..511.
+// - 2x-rate FP16-accumulate MMA (mma.m16n8k16.f16.f16.f16.f16) flushed to FP32 per 32-dim pair (QK^T) and per 16-key
+//   group (PV), hardware __expf softmax, and fused in-register inverse RoPE on dims 448..511.
 template <bool kPacked>
 __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bool sparse) {
     extern __shared__ __align__(128) unsigned char smraw[];
@@ -77,8 +102,8 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
     uint16_t* qh = reinterpret_cast<uint16_t*>(smraw);
     uint16_t* ks = qh + M * kLd;
     uint16_t* ph = ks + kMmaCells * kLd;
-    float* sp = reinterpret_cast<float*>(ph + M * kPLd);   // [2][M][32]
-    float* alpha_s = sp + 2 * M * kMmaCells;
+    float* sp = reinterpret_cast<float*>(ph + M * kPLd);   // [kDimGroups][M][kMmaCells]
+    float* alpha_s = sp + kDimGroups * M * kMmaCells;   // sp is [kDimGroups][M][kMmaCells]
     float* l_s = alpha_s + M;
     int* row_ok = reinterpret_cast<int*>(l_s + M);
 
@@ -86,8 +111,8 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
     const int h0 = (int) blockIdx.x * M, t = (int) blockIdx.y;
     const int id = lane >> 3, r8 = lane & 7;
     const int rg = w & 1;
-    const int kh = (w >> 1) & 1;
-    const int cp = w >> 2;   // 0..3 (8 keys/warp)
+    const int kh = (w >> 1) % kDimGroups;   // head-dim group of QK^T
+    const int cp = (w >> 1) / kDimGroups;   // key group of QK^T
     const int dq = w >> 1;   // 0..7 (64 dims/warp)
     const int c_load = tid >> 4, l16 = tid & 15;
 
@@ -127,48 +152,76 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
     auto run_mma_tile = [&]() {
         // S = Q K^T (2x-rate FP16 MMA per 32-dim pair, flushed to FP32 every kk for <3e-4 accuracy).
         {
-            float cf[4] = {0.f, 0.f, 0.f, 0.f};
+            float cf[kKeyTiles][4];
 #pragma unroll
-            for (int kk = 0; kk < 8; ++kk) {
-                const int kb = (kh * 16 + kk * 2) * 16;
-                uint32_t b[4], ah0[4], ah1[4];
-                ldsm4(b, ks + (cp * 8 + r8) * kLd + kb + id * 8);
+            for (int g = 0; g < kKeyTiles; ++g) cf[g][0] = cf[g][1] = cf[g][2] = cf[g][3] = 0.f;
+#pragma unroll
+            for (int kk = 0; kk < kKkIters; ++kk) {
+                const int kb = kh * kDimsPerWarp + kk * 32;
+                uint32_t ah0[4], ah1[4];
                 ldsm4(ah0, qh + (rg * 16 + (id & 1) * 8 + r8) * kLd + kb + (id >> 1) * 8);
                 ldsm4(ah1, qh + (rg * 16 + (id & 1) * 8 + r8) * kLd + kb + 16 + (id >> 1) * 8);
-                uint32_t ch[2] = {0u, 0u};
-                mma16816_hacc(ch, ah0, b[0], b[1]);
-                mma16816_hacc(ch, ah1, b[2], b[3]);
-                const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&ch[0]));
-                const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&ch[1]));
-                cf[0] += f0.x; cf[1] += f0.y; cf[2] += f1.x; cf[3] += f1.y;
+                uint32_t ch[kKeyTiles][2];
+#pragma unroll
+                for (int g = 0; g < kKeyTiles; ++g) ch[g][0] = ch[g][1] = 0u;
+#pragma unroll
+                for (int g = 0; g < kKeyTiles; ++g) {
+                    uint32_t b[4];
+                    ldsm4(b, ks + (cp * kKeysPerWarp + g * 8 + r8) * kLd + kb + id * 8);
+                    mma16816_hacc(ch[g], ah0, b[0], b[1]);
+                    mma16816_hacc(ch[g], ah1, b[2], b[3]);
+                }
+#pragma unroll
+                for (int g = 0; g < kKeyTiles; ++g) {
+                    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&ch[g][0]));
+                    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&ch[g][1]));
+                    cf[g][0] += f0.x; cf[g][1] += f0.y; cf[g][2] += f1.x; cf[g][3] += f1.y;
+                }
             }
             const int row = rg * 16 + (lane >> 2);
-            const int col = cp * 8 + (lane & 3) * 2;
-            sp[(kh * M + row) * 32 + col] = cf[0];
-            sp[(kh * M + row) * 32 + col + 1] = cf[1];
-            sp[(kh * M + row + 8) * 32 + col] = cf[2];
-            sp[(kh * M + row + 8) * 32 + col + 1] = cf[3];
+            const int col0 = cp * kKeysPerWarp + (lane & 3) * 2;
+#pragma unroll
+            for (int g = 0; g < kKeyTiles; ++g) {
+                const int col = col0 + g * 8;
+                sp[(kh * M + row) * kMmaCells + col] = cf[g][0];
+                sp[(kh * M + row) * kMmaCells + col + 1] = cf[g][1];
+                sp[(kh * M + row + 8) * kMmaCells + col] = cf[g][2];
+                sp[(kh * M + row + 8) * kMmaCells + col + 1] = cf[g][3];
+            }
         }
         __syncthreads();
 
-        // Online softmax: 2 heads/warp, 1 lane/key.
-        const bool valid_lane = row_ok[lane] != 0;
+        // Online softmax: 2 heads/warp, kKeysPerLane keys/lane (lane owns keys lane and 32+lane).
 #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {
             const int h = w * 2 + hh;
-            const float sc = valid_lane ? (sp[h * 32 + lane] + sp[(M + h) * 32 + lane]) : -INFINITY;
-            float mx = sc;
+            float sc[kKeysPerLane], p[kKeysPerLane];
+            float mx = -INFINITY, sum = 0.f;
+#pragma unroll
+            for (int q = 0; q < kKeysPerLane; ++q) {
+                const int key = q * 32 + lane;
+                float v = 0.f;
+#pragma unroll
+                for (int g = 0; g < kDimGroups; ++g) v += sp[(g * M + h) * kMmaCells + key];
+                sc[q] = row_ok[key] ? v : -INFINITY;
+                mx = fmaxf(mx, sc[q]);
+            }
 #pragma unroll
             for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
             const float nm = fmaxf(m[hh], mx);
             const float alpha = __expf(m[hh] - nm);
-            const float p = valid_lane ? __expf(sc - nm) : 0.f;
-            float sum = p;
+#pragma unroll
+            for (int q = 0; q < kKeysPerLane; ++q) {
+                p[q] = row_ok[q * 32 + lane] ? __expf(sc[q] - nm) : 0.f;
+                sum += p[q];
+            }
 #pragma unroll
             for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
             l[hh] = l[hh] * alpha + sum;
             m[hh] = nm;
-            ph[h * kPLd + lane] = __half_as_ushort(__float2half_rn(p));
+#pragma unroll
+            for (int q = 0; q < kKeysPerLane; ++q)
+                ph[h * kPLd + q * 32 + lane] = __half_as_ushort(__float2half_rn(p[q]));
             if (lane == 0) {
                 alpha_s[h] = alpha;
                 l_s[h] = l[hh];
@@ -176,7 +229,7 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
         }
         __syncthreads();
 
-        // O = O * alpha + P V (2x-rate FP16 MMA per 32-key tile -> FP32 acc[]).
+        // O = O * alpha + P V (2x-rate FP16 MMA per 16-key group -> FP32 acc[]).
         {
             const float a0 = alpha_s[rg * 16 + (lane >> 2)], a1 = alpha_s[rg * 16 + (lane >> 2) + 8];
 #pragma unroll
@@ -187,8 +240,9 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
             uint32_t d[8][2];
 #pragma unroll
             for (int j = 0; j < 8; ++j) d[j][0] = d[j][1] = 0u;
+            // 16-key groups across the whole tile; unchanged apart from the tile width.
 #pragma unroll
-            for (int s2 = 0; s2 < 2; ++s2) {
+            for (int s2 = 0; s2 < kMmaCells / 16; ++s2) {
                 uint32_t ah[4];
                 ldsm4(ah, ph + (rg * 16 + (id & 1) * 8 + r8) * kPLd + s2 * 16 + (id >> 1) * 8);
 #pragma unroll
@@ -212,53 +266,57 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
     // Phase 1: Window rows (FP8 packed or FP16).
     for (int j0 = 0; j0 < wn; j0 += kMmaCells) {
         __syncthreads();
-        const int j = j0 + c_load;
-        const bool vc = j < wn;
-        int r = -1;
-        if (vc) {
-            r = (int) ((wstart + j) % wcap);
-            if (r < 0) r += wcap;
-        }
-        if (l16 == 0) row_ok[c_load] = vc ? 1 : 0;
-        uint16_t* dst = ks + c_load * kLd + l16 * 32;
-        if constexpr (kPacked) {
+        // A tile is kRowSub groups of 32 key rows; the 512 threads fill one group per pass (16 threads/row).
+        for (int sub = 0; sub < kRowSub; ++sub) {
+            const int slot = sub * 32 + c_load;
+            const int j = j0 + slot;
+            const bool vc = j < wn;
+            int r = -1;
             if (vc) {
-                const uint8_t* row = win_base + (size_t) r * kWinRowBytes;
-                const uint4 u0 = reinterpret_cast<const uint4*>(row)[l16 * 2];
-                const uint4 u1 = reinterpret_cast<const uint4*>(row)[l16 * 2 + 1];
-                const __half2 hs = __float2half2_rn(rows::ue8m0_value(row[kLatent + l16]));
-                *reinterpret_cast<uint4*>(dst) = make_uint4(
-                    e4m3x2_to_h2(u0.x & 0xffffu, hs), e4m3x2_to_h2(u0.x >> 16, hs),
-                    e4m3x2_to_h2(u0.y & 0xffffu, hs), e4m3x2_to_h2(u0.y >> 16, hs));
-                *reinterpret_cast<uint4*>(dst + 8) = make_uint4(
-                    e4m3x2_to_h2(u0.z & 0xffffu, hs), e4m3x2_to_h2(u0.z >> 16, hs),
-                    e4m3x2_to_h2(u0.w & 0xffffu, hs), e4m3x2_to_h2(u0.w >> 16, hs));
-                *reinterpret_cast<uint4*>(dst + 16) = make_uint4(
-                    e4m3x2_to_h2(u1.x & 0xffffu, hs), e4m3x2_to_h2(u1.x >> 16, hs),
-                    e4m3x2_to_h2(u1.y & 0xffffu, hs), e4m3x2_to_h2(u1.y >> 16, hs));
-                *reinterpret_cast<uint4*>(dst + 24) = make_uint4(
-                    e4m3x2_to_h2(u1.z & 0xffffu, hs), e4m3x2_to_h2(u1.z >> 16, hs),
-                    e4m3x2_to_h2(u1.w & 0xffffu, hs), e4m3x2_to_h2(u1.w >> 16, hs));
-            } else {
-                const uint4 z = make_uint4(0, 0, 0, 0);
-                *reinterpret_cast<uint4*>(dst) = z;
-                *reinterpret_cast<uint4*>(dst + 8) = z;
-                *reinterpret_cast<uint4*>(dst + 16) = z;
-                *reinterpret_cast<uint4*>(dst + 24) = z;
+                r = (int) ((wstart + j) % wcap);
+                if (r < 0) r += wcap;
             }
-        } else {
-            if (vc) {
-                const uint4* src = reinterpret_cast<const uint4*>(win_base + (size_t) r * kAttnHeadDim * 2) + l16 * 4;
-                *reinterpret_cast<uint4*>(dst) = src[0];
-                *reinterpret_cast<uint4*>(dst + 8) = src[1];
-                *reinterpret_cast<uint4*>(dst + 16) = src[2];
-                *reinterpret_cast<uint4*>(dst + 24) = src[3];
+            if (l16 == 0) row_ok[slot] = vc ? 1 : 0;
+            uint16_t* dst = ks + slot * kLd + l16 * 32;
+            if constexpr (kPacked) {
+                if (vc) {
+                    const uint8_t* row = win_base + (size_t) r * kWinRowBytes;
+                    const uint4 u0 = reinterpret_cast<const uint4*>(row)[l16 * 2];
+                    const uint4 u1 = reinterpret_cast<const uint4*>(row)[l16 * 2 + 1];
+                    const __half2 hs = __float2half2_rn(rows::ue8m0_value(row[kLatent + l16]));
+                    *reinterpret_cast<uint4*>(dst) = make_uint4(
+                        e4m3x2_to_h2(u0.x & 0xffffu, hs), e4m3x2_to_h2(u0.x >> 16, hs),
+                        e4m3x2_to_h2(u0.y & 0xffffu, hs), e4m3x2_to_h2(u0.y >> 16, hs));
+                    *reinterpret_cast<uint4*>(dst + 8) = make_uint4(
+                        e4m3x2_to_h2(u0.z & 0xffffu, hs), e4m3x2_to_h2(u0.z >> 16, hs),
+                        e4m3x2_to_h2(u0.w & 0xffffu, hs), e4m3x2_to_h2(u0.w >> 16, hs));
+                    *reinterpret_cast<uint4*>(dst + 16) = make_uint4(
+                        e4m3x2_to_h2(u1.x & 0xffffu, hs), e4m3x2_to_h2(u1.x >> 16, hs),
+                        e4m3x2_to_h2(u1.y & 0xffffu, hs), e4m3x2_to_h2(u1.y >> 16, hs));
+                    *reinterpret_cast<uint4*>(dst + 24) = make_uint4(
+                        e4m3x2_to_h2(u1.z & 0xffffu, hs), e4m3x2_to_h2(u1.z >> 16, hs),
+                        e4m3x2_to_h2(u1.w & 0xffffu, hs), e4m3x2_to_h2(u1.w >> 16, hs));
+                } else {
+                    const uint4 z = make_uint4(0, 0, 0, 0);
+                    *reinterpret_cast<uint4*>(dst) = z;
+                    *reinterpret_cast<uint4*>(dst + 8) = z;
+                    *reinterpret_cast<uint4*>(dst + 16) = z;
+                    *reinterpret_cast<uint4*>(dst + 24) = z;
+                }
             } else {
-                const uint4 z = make_uint4(0, 0, 0, 0);
-                *reinterpret_cast<uint4*>(dst) = z;
-                *reinterpret_cast<uint4*>(dst + 8) = z;
-                *reinterpret_cast<uint4*>(dst + 16) = z;
-                *reinterpret_cast<uint4*>(dst + 24) = z;
+                if (vc) {
+                    const uint4* src = reinterpret_cast<const uint4*>(win_base + (size_t) r * kAttnHeadDim * 2) + l16 * 4;
+                    *reinterpret_cast<uint4*>(dst) = src[0];
+                    *reinterpret_cast<uint4*>(dst + 8) = src[1];
+                    *reinterpret_cast<uint4*>(dst + 16) = src[2];
+                    *reinterpret_cast<uint4*>(dst + 24) = src[3];
+                } else {
+                    const uint4 z = make_uint4(0, 0, 0, 0);
+                    *reinterpret_cast<uint4*>(dst) = z;
+                    *reinterpret_cast<uint4*>(dst + 8) = z;
+                    *reinterpret_cast<uint4*>(dst + 16) = z;
+                    *reinterpret_cast<uint4*>(dst + 24) = z;
+                }
             }
         }
         __syncthreads();
@@ -267,47 +325,55 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
 
     // Phase 2: Selected compressed rows (FP4 packed or FP16).
     for (int j0 = 0; j0 < n_sel; j0 += kMmaCells) {
-        const int j = j0 + c_load;
-        int r = -1;
-        if (j < n_sel) {
-            const int id_c = sel_row[j];
-            if (id_c >= 0 && id_c < comp_lim) r = id_c;
-        }
-        const bool any = __syncthreads_or(r >= 0);
-        if (!any) continue;
-        if (l16 == 0) row_ok[c_load] = r >= 0 ? 1 : 0;
-        uint16_t* dst = ks + c_load * kLd + l16 * 32;
-        if constexpr (kPacked) {
-            if (r >= 0) {
-                const uint8_t* row = comp_base + (size_t) r * kCompRowBytes;
-                const uint4 q = reinterpret_cast<const uint4*>(row)[l16];
-                const uint16_t sc16 = reinterpret_cast<const uint16_t*>(row + kLatent / 2)[l16];
-                const __half2 hs0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (sc16 & 0xffu), __NV_E4M3)));
-                const __half2 hs1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (sc16 >> 8), __NV_E4M3)));
-                *reinterpret_cast<uint4*>(dst) = fp4x8_to_h8(q.x, hs0);
-                *reinterpret_cast<uint4*>(dst + 8) = fp4x8_to_h8(q.y, hs0);
-                *reinterpret_cast<uint4*>(dst + 16) = fp4x8_to_h8(q.z, hs1);
-                *reinterpret_cast<uint4*>(dst + 24) = fp4x8_to_h8(q.w, hs1);
-            } else {
-                const uint4 z = make_uint4(0, 0, 0, 0);
-                *reinterpret_cast<uint4*>(dst) = z;
-                *reinterpret_cast<uint4*>(dst + 8) = z;
-                *reinterpret_cast<uint4*>(dst + 16) = z;
-                *reinterpret_cast<uint4*>(dst + 24) = z;
+        int r[kRowSub];
+        bool mine = false;
+        for (int sub = 0; sub < kRowSub; ++sub) {
+            r[sub] = -1;
+            const int j = j0 + sub * 32 + c_load;
+            if (j < n_sel) {
+                const int id_c = sel_row[j];
+                if (id_c >= 0 && id_c < comp_lim) r[sub] = id_c;
             }
-        } else {
-            if (r >= 0) {
-                const uint4* src = reinterpret_cast<const uint4*>(comp_base + (size_t) r * kAttnHeadDim * 2) + l16 * 4;
-                *reinterpret_cast<uint4*>(dst) = src[0];
-                *reinterpret_cast<uint4*>(dst + 8) = src[1];
-                *reinterpret_cast<uint4*>(dst + 16) = src[2];
-                *reinterpret_cast<uint4*>(dst + 24) = src[3];
+            mine |= (r[sub] >= 0);
+        }
+        const bool any = __syncthreads_or(mine);
+        if (!any) continue;
+        for (int sub = 0; sub < kRowSub; ++sub) {
+            const int slot = sub * 32 + c_load;
+            if (l16 == 0) row_ok[slot] = r[sub] >= 0 ? 1 : 0;
+            uint16_t* dst = ks + slot * kLd + l16 * 32;
+            if constexpr (kPacked) {
+                if (r[sub] >= 0) {
+                    const uint8_t* row = comp_base + (size_t) r[sub] * kCompRowBytes;
+                    const uint4 q = reinterpret_cast<const uint4*>(row)[l16];
+                    const uint16_t sc16 = reinterpret_cast<const uint16_t*>(row + kLatent / 2)[l16];
+                    const __half2 hs0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (sc16 & 0xffu), __NV_E4M3)));
+                    const __half2 hs1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (sc16 >> 8), __NV_E4M3)));
+                    *reinterpret_cast<uint4*>(dst) = fp4x8_to_h8(q.x, hs0);
+                    *reinterpret_cast<uint4*>(dst + 8) = fp4x8_to_h8(q.y, hs0);
+                    *reinterpret_cast<uint4*>(dst + 16) = fp4x8_to_h8(q.z, hs1);
+                    *reinterpret_cast<uint4*>(dst + 24) = fp4x8_to_h8(q.w, hs1);
+                } else {
+                    const uint4 z = make_uint4(0, 0, 0, 0);
+                    *reinterpret_cast<uint4*>(dst) = z;
+                    *reinterpret_cast<uint4*>(dst + 8) = z;
+                    *reinterpret_cast<uint4*>(dst + 16) = z;
+                    *reinterpret_cast<uint4*>(dst + 24) = z;
+                }
             } else {
-                const uint4 z = make_uint4(0, 0, 0, 0);
-                *reinterpret_cast<uint4*>(dst) = z;
-                *reinterpret_cast<uint4*>(dst + 8) = z;
-                *reinterpret_cast<uint4*>(dst + 16) = z;
-                *reinterpret_cast<uint4*>(dst + 24) = z;
+                if (r[sub] >= 0) {
+                    const uint4* src = reinterpret_cast<const uint4*>(comp_base + (size_t) r[sub] * kAttnHeadDim * 2) + l16 * 4;
+                    *reinterpret_cast<uint4*>(dst) = src[0];
+                    *reinterpret_cast<uint4*>(dst + 8) = src[1];
+                    *reinterpret_cast<uint4*>(dst + 16) = src[2];
+                    *reinterpret_cast<uint4*>(dst + 24) = src[3];
+                } else {
+                    const uint4 z = make_uint4(0, 0, 0, 0);
+                    *reinterpret_cast<uint4*>(dst) = z;
+                    *reinterpret_cast<uint4*>(dst + 8) = z;
+                    *reinterpret_cast<uint4*>(dst + 16) = z;
+                    *reinterpret_cast<uint4*>(dst + 24) = z;
+                }
             }
         }
         __syncthreads();
