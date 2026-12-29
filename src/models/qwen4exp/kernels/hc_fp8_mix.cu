@@ -407,6 +407,8 @@ AdaScratch ada_scratch(bool allocate) {
         if (cudaMalloc(&base, norm_bytes + lo_bytes) == cudaSuccess) {
             s.normalized = reinterpret_cast<Bf*>(base);
             s.lo = reinterpret_cast<float*>(base + norm_bytes);
+        } else {
+            (void) cudaGetLastError();
         }
     }
     if (s.normalized == nullptr && !allocate) {
@@ -685,6 +687,14 @@ __global__ void __launch_bounds__(32 * kAdaUpWarps) ada_up_mix_fp8_kernel(const 
         if (lane == 0) mixed[(std::int64_t) (t0 + t) * kAdaWidth + j] = sum * 0.25f;
     }
 }
+
+__global__ void ada_tap_bf16_kernel(const float* __restrict__ src, std::uint16_t* __restrict__ dst,
+                                    int width, std::int64_t ld) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (d < width)
+        dst[(std::int64_t) t * ld + d] = __bfloat16_as_ushort(__float2bfloat16_rn(src[(std::int64_t) t * width + d]));
+}
 }  // namespace
 
 std::uint64_t hc_fp8_mix_scratch_bytes() {
@@ -746,6 +756,10 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
     default: launch_up.template operator()<kAdaTile>(); break;
     }
     if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
+    if (a.tap_bf16 != nullptr) {
+        const std::int64_t ld = a.tap_ld > 0 ? a.tap_ld : a.n_embd;
+        ada_tap_bf16_kernel<<<dim3((a.n_embd + 255) / 256, a.T), 256, 0, stream>>>(a.mixed, a.tap_bf16, a.n_embd, ld);
+    }
     return cudaGetLastError() == cudaSuccess;
 }
 
