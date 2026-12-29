@@ -1,0 +1,388 @@
+// tests/prefill/moe_mxfp4_i8_v2.cu - standalone gate for src/prefill/moe_mxfp4_i8_v2.cu: random products through the
+// real Product interface, compared value-for-value against a CPU reference. Scales are powers of two so the
+// comparison is exact.  Build and run: tests/prefill/moe_mxfp4_i8_v2.md.  Exit 77 without an sm_80 or newer GPU.
+//   moe_mxfp4_i8_v2_test M N K E seed [u [hexBn] | d | b [iters] | r file.bin]
+//     u [hexBn]: uniform probe (A=1, SA=1, SB=128, Bn=hexBn), prints C[0][0..7] (expect K * value)
+//     d: dump block (0,0,0) step-0 codes/scales and compare against Bn/SB (requires M=N=128, E=1)
+//     r file.bin: replay a product captured from the live engine (cap_*.bin, any path): runs prod and v2, compares
+//       both against the CPU reference decoded from the captured xq/W. ids are remapped to identity.
+#include "moe_mxfp4_i8_v2.hpp"
+#include "moe_mxfp4_i8.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <algorithm>
+#include <vector>
+
+using namespace basalt::prefill::mmq;
+
+static const int kE2M1[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+
+static void gpu_err(const char* w) {
+    cudaError_t e = cudaGetLastError();
+    if (e) { printf("CUDA %s: %s\n", w, cudaGetErrorString(e)); exit(1); }
+}
+
+// replay a captured engine product: real activations (arbitrary FP32 scales) and real weights (full E8M0 range)
+static int replay(const char* fname) {
+    FILE* f = fopen(fname, "rb");
+    if (!f) { printf("replay: cannot open %s\n", fname); return 2; }
+    long long hdr[10];
+    if (fread(hdr, 8, 10, f) != 10) { printf("replay: bad header\n"); return 2; }
+    const int N = (int) hdr[0], K = (int) hdr[1], E = (int) hdr[2], M = (int) hdr[3];
+    const long long ld = hdr[5], wtot = hdr[6], xtot = hdr[7];
+    const int KB = K / 32, KS = K / 128;
+    std::vector<int32_t> bounds(E + 1), ids(M);
+    std::vector<uint8_t> w((size_t) wtot), xq((size_t) xtot);
+    if (fread(bounds.data(), 4, E + 1, f) != (size_t) E + 1 || fread(ids.data(), 4, M, f) != (size_t) M ||
+        fread(w.data(), 1, w.size(), f) != w.size() || fread(xq.data(), 1, xq.size(), f) != xq.size()) {
+        printf("replay: truncated capture\n"); return 2;
+    }
+    fclose(f);
+    printf("replay %s: %dx%dx%d E=%d total=%d ld=%lld\n", fname, M, N, K, E, M, ld);
+    // bisection knobs: replace one side with benign synthetic data to localize the divergence
+    if (const char* side = getenv("REPLAY_SYN")) {
+        srand(7);
+        if (strchr(side, 'a')) {   // synthetic activations: A=1, SA=1
+            for (size_t i = 0; i < xq.size(); ++i) xq[i] = 0;
+            for (int kb = 0; kb < KS; ++kb)
+                for (int r = 0; r < M; ++r) {
+                    uint8_t* blk = xq.data() + ((size_t) kb * M + r) * 144;
+                    for (int q = 0; q < 4; ++q) reinterpret_cast<float*>(blk)[q] = 1.f;
+                    for (int j = 0; j < 128; ++j) blk[16 + j] = 1;
+                }
+        }
+        if (strchr(side, 'w')) {   // synthetic weights: codes 0x11, SB=128
+            for (size_t i = 0; i < w.size(); ++i) {
+                const int m = (int) (i % (KB * 17));
+                w[i] = m == 0 ? (uint8_t) 128 : (uint8_t) 0x11;
+            }
+        }
+        printf("  REPLAY_SYN=%s applied\n", side);
+    }
+    // CPU reference straight off the captured tensors; ids remapped to identity (dst row = gathered row)
+    std::vector<float> Cref((size_t) M * N, 0.f);
+    for (int e = 0; e < E; ++e)
+        for (int r = bounds[e]; r < bounds[e + 1]; ++r)
+            for (int n = 0; n < N; ++n) {
+                const uint8_t* wrow = w.data() + ((size_t) e * N + n) * KB * 17;
+                float acc = 0.f;
+                for (int kb = 0; kb < KB; ++kb) {
+                    const size_t blk = ((size_t) (kb / 4) * M + r) * 144;   // the 128-col block holding this 32-col one
+                    const float* sa = reinterpret_cast<const float*>(xq.data() + blk) + (kb % 4);
+                    const int8_t* aq = (const int8_t*) (xq.data() + blk + 16 + (kb % 4) * 32);
+                    const uint8_t* codes = wrow + kb * 17 + 1;
+                    int32_t sum = 0;
+                    for (int k = 0; k < 32; ++k)
+                        sum += (int) aq[k] * kE2M1[(codes[k & 15] >> ((k >= 16) * 4)) & 15];
+                    acc += *sa * ldexpf(1.f, (int) wrow[kb * 17] - 128) * (float) sum;
+                }
+                Cref[(size_t) r * N + n] = acc;
+            }
+    // GPU: identity ids, two dst buffers
+    std::vector<int32_t> idmap(M);
+    for (int r = 0; r < M; ++r) idmap[r] = r;
+    uint8_t *dxq, *dW; int32_t *dBounds, *dIds; float *dP, *dV;
+    cudaMalloc(&dxq, xq.size()); cudaMalloc(&dW, w.size());
+    cudaMalloc(&dBounds, (E + 1) * 4); cudaMalloc(&dIds, M * 4);
+    cudaMalloc(&dP, (size_t) M * ld * 4); cudaMalloc(&dV, (size_t) M * ld * 4);
+    cudaMemcpy(dxq, xq.data(), xq.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dW, w.data(), w.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dBounds, bounds.data(), (E + 1) * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dIds, idmap.data(), M * 4, cudaMemcpyHostToDevice);
+    cudaMemset(dP, 0x7F, (size_t) M * ld * 4);
+    cudaMemset(dV, 0x7F, (size_t) M * ld * 4);
+    gpu_err("replay upload");
+    Product p;
+    p.w = dW;
+    p.w_ptrs = nullptr;
+    p.type = 39;
+    p.w_rows = N;
+    p.w_cols = K;
+    p.expert_bytes = (size_t) N * KB * 17;
+    p.n = E;
+    p.xq = dxq;
+    p.bounds = dBounds;
+    p.ids = dIds;
+    p.total_rows = M;
+    p.max_rows = 0;
+    for (int e = 0; e < E; ++e) p.max_rows = std::max(p.max_rows, (int64_t) bounds[e + 1] - bounds[e]);
+    p.ld_dst = ld;
+    p.colmajor_w4 = false;
+    p.relu2_q8 = nullptr;
+    p.relu2_cap = 0.f;
+    p.opt_rows = 0;
+    p.dst = dP;
+    mxfp4_run(p, 0);
+    cudaDeviceSynchronize(); gpu_err("replay prod");
+    p.dst = dV;
+    mxfp4_v2_run(p, 0);
+    cudaDeviceSynchronize(); gpu_err("replay v2");
+    std::vector<float> Cp((size_t) M * ld), Cv((size_t) M * ld);
+    cudaMemcpy(Cp.data(), dP, Cp.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(Cv.data(), dV, Cv.size() * 4, cudaMemcpyDeviceToHost);
+    double wp = 0, wv = 0, wpp = 0;
+    size_t ip = 0, iv = 0, ipp = 0;
+    for (int r = 0; r < M; ++r)
+        for (int n = 0; n < N; ++n) {
+            const double ref = Cref[(size_t) r * N + n];
+            const double dp = fabs((double) Cp[(size_t) r * ld + n] - ref);
+            const double dv = fabs((double) Cv[(size_t) r * ld + n] - ref);
+            const double dpp = fabs((double) Cp[(size_t) r * ld + n] - Cv[(size_t) r * ld + n]);
+            if (dp > wp) { wp = dp; ip = (size_t) r * N + n; }
+            if (dv > wv) { wv = dv; iv = (size_t) r * N + n; }
+            if (dpp > wpp) { wpp = dpp; ipp = (size_t) r * N + n; }
+        }
+    const size_t rp = ip / N, ivr = iv / N, ir = ipp / N;
+    printf("  prod vs ref: worst %.4e at r=%zu n=%zu (prod %.6e ref %.6e)\n", wp, rp, ip % N,
+           Cp[rp * ld + ip % N], Cref[ip]);
+    printf("  v2   vs ref: worst %.4e at r=%zu n=%zu (v2 %.6e ref %.6e)\n", wv, ivr, iv % N,
+           Cv[ivr * ld + iv % N], Cref[iv]);
+    printf("  v2   vs prod: worst %.4e at r=%zu n=%zu\n", wpp, ir, ipp % N);
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    setvbuf(stdout, 0, _IONBF, 0);
+    int n_dev = 0;
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1 || cudaGetDeviceProperties(&prop, 0) != cudaSuccess ||
+        prop.major < 8) {   // the kernel stages with cp.async and drives the int8 tensor cores: sm_80 and newer only
+        printf("moe_mxfp4_i8_v2: needs an sm_80 or newer GPU, skipped\n");
+        return 77;
+    }
+    if (argc > 2 && !strcmp(argv[1], "r")) return replay(argv[2]);
+    const int M = argc > 1 ? atoi(argv[1]) : 256;     // gathered token rows (multiple of 128)
+    const int N = argc > 2 ? atoi(argv[2]) : 512;     // weight rows
+    const int K = argc > 3 ? atoi(argv[3]) : 1024;    // weight columns
+    const int E = argc > 4 ? atoi(argv[4]) : 2;       // experts
+    const bool uni = argc > 6 && !strcmp(argv[6], "u");
+    const char iso = argc > 6 && strlen(argv[6]) == 1 && strchr("ast", argv[6][0]) ? argv[6][0] : 0;  // a: rand A; s: rand SA; t: rand SB
+    const bool bench = argc > 6 && !strcmp(argv[6], "b");
+    const bool dump = argc > 6 && !strcmp(argv[6], "d");
+    const int bnb = uni && argc > 7 ? (int) strtol(argv[7], 0, 16) : 0x11;
+    srand(argc > 5 ? atoi(argv[5]) : 7);
+
+    std::vector<int32_t> bounds(E + 1);
+    bounds[0] = 0;
+    for (int e = 0; e < E; ++e) bounds[e + 1] = (int) ((int64_t) (e + 1) * M / E);  // unaligned: the engine gives arbitrary bounds
+    bounds[E] = M;
+
+    const int KB = K / 32, KS = K / 128;
+    std::vector<int8_t> A((size_t) M * K);
+    std::vector<float> SA((size_t) M * KB);
+    for (auto& x : A) x = (uni || iso == 's' || iso == 't') ? 1 : (int8_t) (rand() % 255 - 127);
+    for (auto& x : SA) x = (uni || iso == 'a' || iso == 't') ? 1.f : ldexpf(1.f, rand() % 9 - 4);
+    std::vector<uint8_t> Bn((size_t) N * (K / 2)), SB((size_t) N * KB);
+    for (auto& x : Bn) x = (uni || iso) ? (uint8_t) (uni ? bnb : 0x11) : (uint8_t) (rand() & 0xFF);
+    for (auto& x : SB) x = (uni || iso == 'a' || iso == 's') ? 128 : (uint8_t) (121 + rand() % 15);
+    std::vector<int32_t> ids(M);
+    if (uni || dump || iso || bench) {
+        for (int i = 0; i < M; ++i) ids[i] = i;
+    } else {
+        std::vector<int32_t> pool(2 * M);
+        for (int i = 0; i < 2 * M; ++i) pool[i] = i;
+        for (int i = 0; i < M; ++i) { int j = i + rand() % (2 * M - i); std::swap(pool[i], pool[j]); ids[i] = pool[i]; }   // distinct: colliding ids make the epilogue order-dependent
+    }
+
+    std::vector<float> Cref((size_t) (uni || dump || bench ? M : 2 * M) * N, 0.f);
+    if (!bench)   // the CPU reference at bench sizes would take hours; the GPU bench needs no reference
+    for (int e = 0; e < E; ++e)
+        for (int r = bounds[e]; r < bounds[e + 1]; ++r)
+            for (int n = 0; n < N; ++n) {
+                float acc = 0.f;
+                for (int kb = 0; kb < KB; ++kb) {
+                    int32_t sum = 0;
+                    for (int k = kb * 32; k < kb * 32 + 32; ++k)
+                        sum += (int) A[(size_t) r * K + k] *
+                               kE2M1[(Bn[(size_t) n * (K / 2) + kb * 16 + (k & 15)] >> ((k >= kb * 32 + 16) * 4)) & 15];
+                    acc += SA[(size_t) r * KB + kb] * ldexpf(1.f, (int) SB[(size_t) n * KB + kb] - 128) * (float) sum;
+                }
+                Cref[(size_t) ids[r] * N + n] = acc;
+            }
+
+    std::vector<uint8_t> xq((size_t) KS * M * 144);
+    for (int k = 0; k < KS; ++k)
+        for (int r = 0; r < M; ++r) {
+            uint8_t* blk = xq.data() + ((size_t) k * M + r) * 144;
+            memcpy(blk, &SA[(size_t) r * KB + k * 4], 16);
+            memcpy(blk + 16, &A[(size_t) r * K + k * 128], 128);
+        }
+    std::vector<uint8_t> W((size_t) E * N * KB * 17);
+    for (int e = 0; e < E; ++e)
+        for (int n = 0; n < N; ++n)
+            for (int kb = 0; kb < KB; ++kb) {
+                uint8_t* row = W.data() + ((size_t) e * N + n) * KB * 17;
+                row[kb * 17] = SB[(size_t) n * KB + kb];
+                memcpy(row + kb * 17 + 1, &Bn[(size_t) n * (K / 2) + kb * 16], 16);
+            }
+
+    uint8_t *dxq, *dW; int32_t *dBounds, *dIds; float* dC;
+    cudaMalloc(&dxq, xq.size()); cudaMalloc(&dW, W.size()); cudaMalloc(&dC, Cref.size() * 4);
+    cudaMalloc(&dBounds, (E + 1) * 4); cudaMalloc(&dIds, M * 4);
+    cudaMemcpy(dxq, xq.data(), xq.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dW, W.data(), W.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dBounds, bounds.data(), (E + 1) * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dIds, ids.data(), M * 4, cudaMemcpyHostToDevice);
+    cudaMemset(dC, 0x7F, Cref.size() * 4);
+    gpu_err("upload");
+
+    Product p;
+    p.w = dW;
+    p.type = 39;   // GGML_TYPE_MXFP4
+    p.w_rows = N;
+    p.w_cols = K;
+    p.expert_bytes = (size_t) N * KB * 17;
+    p.n = E;
+    p.xq = dxq;
+    p.bounds = dBounds;
+    p.ids = dIds;
+    p.total_rows = M;
+    p.max_rows = 0;
+    for (int e = 0; e < E; ++e) p.max_rows = std::max(p.max_rows, (int64_t) bounds[e + 1] - bounds[e]);
+    p.dst = dC;
+    p.ld_dst = N;
+
+    if (dump) {
+        const size_t dbsz = 150000;
+        uint8_t* ddbg; cudaMalloc(&ddbg, dbsz);
+        mxfp4_v2_dbg(p, 0, ddbg);
+        cudaDeviceSynchronize(); gpu_err("dbg");
+        std::vector<uint8_t> db(dbsz);
+        cudaMemcpy(db.data(), ddbg, dbsz, cudaMemcpyDeviceToHost);
+        int bad = 0, shown = 0;
+        int badr[8] = {}, badc[8] = {};
+        for (int r = 0; r < 128; ++r)
+            for (int col = 0; col < 128; ++col) {
+                const int kb = col / 32, j = col % 32;
+                const int8_t want = kE2M1[(Bn[(size_t) r * (K / 2) + kb * 16 + (j & 15)] >> ((j >= 16) * 4)) & 15];
+                const int off = r * 128 + (((col / 16) ^ (r & 7)) << 4) + (col & 15);
+                const int8_t got = (int8_t) db[off];
+                if (got != want) { ++bad; ++badr[r & 7]; ++badc[col / 16]; if (shown++ < 4) printf("codes r=%d col=%d got %d want %d\n", r, col, got, want); }
+            }
+        for (int k = 0; k < 4; ++k)
+            for (int r = 0; r < 128; ++r) {
+                const float want = ldexpf(1.f, (int) SB[(size_t) r * KB + k] - 128);
+                const float got = reinterpret_cast<const float*>(db.data() + 16384)[k * 128 + r];
+                if (got != want && shown++ < 24) printf("sb k=%d r=%d got %g want %g\n", k, r, got, want);
+            }
+        printf("bad by r%%8:"); for (int i = 0; i < 8; ++i) printf(" %d", badr[i]); printf("\nbad by chunk:"); for (int i = 0; i < 8; ++i) printf(" %d", badc[i]); printf("\n");
+        for (int rr = 0; rr < 6; ++rr) {
+            printf("r=%d got: ", rr);
+            for (int c = 0; c < 32; ++c) printf("%4d", (int8_t) db[rr * 128 + (((c / 16) ^ (rr & 7)) << 4) + (c & 15)]);
+            printf("\nr=%d want:", rr);
+            for (int c = 0; c < 32; ++c)
+                printf("%4d", kE2M1[(Bn[(size_t) rr * (K / 2) + (c / 32) * 16 + (c & 15)] >> ((c >= 16 && c < 32) * 4)) & 15]);
+            printf("\nBn[0][0..15]: ");
+            for (int c = 0; c < 16; ++c) printf("%02x ", Bn[c]);
+            printf("\n");
+        }
+        for (int rr = 1; rr <= 1; ++rr) {
+            const uint32_t* vr = reinterpret_cast<const uint32_t*>(db.data() + 70000);
+            printf("vlo/vhi r=%d gp0: ", rr);
+            for (int i = 0; i < 4; ++i) printf(" %08x", vr[(2 * rr) * 8 + i]);
+            const uint32_t* wd = reinterpret_cast<const uint32_t*>(db.data() + 50000);
+            printf("words r=%d gp0:", rr);
+            for (int j = 0; j < 4; ++j) printf(" %08x", wd[(2 * rr) * 16 + j]);
+            printf("  expect:");
+            for (int j = 0; j < 4; ++j) { uint32_t x = 0; for (int b = 3; b >= 0; --b) x = x * 256 + W[(size_t) rr * KB * 17 + 1 + 4 * j + b]; printf(" %08x", x); }
+            printf("\n");
+        }
+        for (int rr = 1; rr <= 3; rr += 2) {
+            printf("H r=%d h0: ", rr);
+            for (int i = 0; i < 11; ++i) printf("%02x", db[20000 + (2 * rr) * 44 + i]);
+            printf(" | row bytes: ");
+            for (int i = 0; i < 44; ++i) printf("%02x", W[(size_t) rr * KB * 17 + i] ? W[(size_t) rr * KB * 17 + i] : 0);
+            printf("\n");
+        }
+        const uint32_t* af = reinterpret_cast<const uint32_t*>(db.data() + 90000);
+        const uint32_t* af2 = reinterpret_cast<const uint32_t*>(db.data() + 120000);
+        int afbad = 0, afshown = 0;
+        for (int rt = 0; rt < 4; ++rt)
+            for (int k32 = 0; k32 < 4; ++k32)
+                for (int t = 0; t < 256; ++t) {
+                    const int wq = t >> 5, wm = wq >> 2, g = (t & 31) >> 2, tig = t & 3;
+                    const int tok = wm * 64 + rt * 16 + g;
+                    for (int q = 0; q < 4; ++q) {
+                        const int row = tok + (q == 1 || q == 3 ? 8 : 0), koff = k32 * 32 + (q >= 2 ? 16 : 0) + tig * 4;
+                        const uint32_t want = (uint8_t) A[(size_t) row * K + koff] | ((uint32_t) (uint8_t) A[(size_t) row * K + koff + 1] << 8) |
+                                              ((uint32_t) (uint8_t) A[(size_t) row * K + koff + 2] << 16) | ((uint32_t) (uint8_t) A[(size_t) row * K + koff + 3] << 24);
+                        if (af[(rt * 4 + k32) * 256 + t * 4 + q] != want) {
+                            ++afbad;
+                            if (afshown++ < 8) {
+                                int fr = -1, fc = -1;
+                                const uint32_t gv = af[(rt * 4 + k32) * 256 + t * 4 + q];
+                                for (int rr = 0; rr < M && fc < 0; ++rr)
+                                    for (int cc = 0; cc + 3 < K; ++cc)
+                                        if ((uint8_t) A[(size_t) rr * K + cc] == (uint8_t) gv && (uint8_t) A[(size_t) rr * K + cc + 1] == (uint8_t) (gv >> 8) &&
+                                            (uint8_t) A[(size_t) rr * K + cc + 2] == (uint8_t) (gv >> 16) && (uint8_t) A[(size_t) rr * K + cc + 3] == (uint8_t) (gv >> 24)) {
+                                            fr = rr; fc = cc; break;
+                                        }
+                                printf("af rt=%d k32=%d t=%d q=%d got %08x want %08x found A[%d][%d]\n", rt, k32, t, q,
+                                                      af[(rt * 4 + k32) * 256 + t * 4 + q], want, fr, fc); }
+                            if (af2[(rt * 4 + k32) * 256 + t * 4 + q] != af[(rt * 4 + k32) * 256 + t * 4 + q] && afshown < 20)
+                                printf("REGDIFF rt=%d k32=%d t=%d q=%d reg %08x raw %08x\n", rt, k32, t, q,
+                                       af[(rt * 4 + k32) * 256 + t * 4 + q], af2[(rt * 4 + k32) * 256 + t * 4 + q]);
+                        }
+                    }
+                }
+        printf("af mismatches: %d / %d\ncodes mismatches: %d / %d\n", afbad, 4 * 4 * 256 * 4, bad, 128 * 128);
+        return bad ? 1 : 0;
+    }
+
+    if (bench) {   // bench: v2 vs production mxfp4_run
+        const int iters = argc > 7 ? atoi(argv[7]) : 50;
+        cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+        for (int i = 0; i < 3; ++i) mxfp4_v2_run(p, 0);
+        cudaEventRecord(e0);
+        for (int i = 0; i < iters; ++i) mxfp4_v2_run(p, 0);
+        cudaEventRecord(e1); cudaEventSynchronize(e1); gpu_err("bench v2");
+        float ms_v2; cudaEventElapsedTime(&ms_v2, e0, e1); ms_v2 /= iters;
+        for (int i = 0; i < 3; ++i) mxfp4_run(p, 0);
+        cudaEventRecord(e0);
+        for (int i = 0; i < iters; ++i) mxfp4_run(p, 0);
+        cudaEventRecord(e1); cudaEventSynchronize(e1); gpu_err("bench prod");
+        float ms_pr; cudaEventElapsedTime(&ms_pr, e0, e1); ms_pr /= iters;
+        const double fl = 2.0 * M * N * K;
+        printf("bench %dx%dx%d E=%d: v2 %8.1f us (%6.1f TOPS)  prod %8.1f us (%6.1f TOPS)  speedup %.2fx\n",
+               M, N, K, E, ms_v2 * 1e3, fl / (ms_v2 * 1e-3) / 1e12, ms_pr * 1e3, fl / (ms_pr * 1e-3) / 1e12, ms_pr / ms_v2);
+        return 0;
+    }
+    mxfp4_v2_run(p, 0);
+    cudaDeviceSynchronize();
+    gpu_err("run");
+
+    std::vector<float> C(Cref.size());
+    cudaMemcpy(C.data(), dC, C.size() * 4, cudaMemcpyDeviceToHost);
+    if (uni || iso) {
+        printf("C[0][0..7] =");
+        for (int i = 0; i < 8; ++i) printf(" %.1f", C[i]);
+        double ex = 0;
+        for (int kb = 0; kb < KB; ++kb)
+            ex += (double) SA[kb] * ldexpf(1.f, (int) SB[kb] - 128) * 32.0 * kE2M1[(Bn[kb * 16] & 15)];
+        printf("   row0 expect %.1f\n", ex);
+        for (int mm = 1; mm < 4; ++mm) {
+            double ex2 = 0;
+            for (int kb = 0; kb < KB; ++kb)
+                ex2 += (double) SA[(size_t) mm * KB + kb] * ldexpf(1.f, (int) SB[kb] - 128) * 32.0 * kE2M1[(Bn[kb * 16] & 15)];
+            printf("C[%d][0..3] = %.1f %.1f %.1f %.1f  expect %.1f\n", mm, C[(size_t) mm * N], C[(size_t) mm * N + 1], C[(size_t) mm * N + 2], C[(size_t) mm * N + 3], ex2);
+        }
+    }
+    std::vector<char> touched(Cref.size() / N, 0);
+    for (int r = 0; r < M; ++r) touched[ids[r]] = 1;
+    double maxa = 0, maxr = 0; size_t am = 0;
+    for (size_t i = 0; i < C.size(); ++i) {
+        if (!touched[i / N]) continue;
+        const double a = fabs((double) C[i] - Cref[i]);
+        if (a > maxa) { maxa = a; am = i; }
+        if (fabs(Cref[i]) > 1e-6) maxr = std::max(maxr, a / fabs((double) Cref[i]));
+    }
+    printf("int8_v2 %dx%dx%d E=%d: max abs %.3e  max rel %.3e  %s", M, N, K, E, maxa, maxr, maxr < 1e-6 ? "PASS" : "FAIL");
+    if (maxr >= 1e-6) printf("   argmax m=%zu n=%zu C=%.6e Cref=%.6e", am / N, am % N, C[am], Cref[am]);
+    printf("\n");
+    return maxr < 1e-6 ? 0 : 1;
+}

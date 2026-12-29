@@ -2,7 +2,7 @@
 // src/prefill/mmq/; mmq_host.cu supplies the host symbols it references.
 #include "moe_mxfp4_i8.hpp"
 #include "moe_mxfp4_i8_v2.hpp"
-#include <unistd.h>
+#include "basalt/core/diag.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 
@@ -19,13 +19,14 @@
 namespace basalt::prefill::mmq {
 
 namespace {
-// the S7 gate, read once: BASALT_INT8_MMA wins; else the toggle file (a service restart cannot set env without a
-// unit edit, and the unit stays untouched); the choice is logged once so the golden run records which path ran.
+// the S7 gate, read once: --int8-moe on switches the row-major MXFP4 tiles onto the int8 tensor-core path; the
+// choice is logged once so the run's log records which path served it.
 bool int8_mma_enabled() {
     static const bool on = [] {
-        const char* e = std::getenv("BASALT_INT8_MMA");
-        if (e != nullptr && *e != 0) return std::atoi(e) != 0;
-        return access("/home/g/basalt_opt/int8_on", F_OK) == 0;
+        const bool v = basalt::core::diagnostics().int8_moe;
+        basalt::log::info("basalt", "prefill mmq: row-major MXFP4 experts on the %s",
+                          v ? "int8 tensor-core path (--int8-moe on)" : "existing mxfp4 products");
+        return v;
     }();
     return on;
 }
@@ -350,8 +351,8 @@ void Context::run(const Product& p, void* stream) {
         mxfp8::run(m, stream);
         return;
     }
-    // S7 (experimental): the int8 tensor-core path for row-major MXFP4 tiles. BASALT_INT8_MMA=1 in the environment
-    // or the file /home/g/basalt_opt/int8_on switches it on; colmajor weights and the squared ReLU stay with mxfp4_run.
+    // S7 (experimental): the int8 tensor-core path for row-major MXFP4 tiles, switched on by --int8-moe on; colmajor
+    // weights and the squared ReLU stay with mxfp4_run.
     if (int8_mma_enabled() && p.type == GGML_TYPE_MXFP4 && !p.colmajor_w4 && !p.relu2_q8 && mxfp4_v2_fits(p)) {
         mxfp4_v2_run(p, stream);
         return ck(cudaGetLastError(), "mxfp4 int8 v2");
