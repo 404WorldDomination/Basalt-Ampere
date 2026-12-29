@@ -70,14 +70,22 @@ constexpr int kKeyTiles = kKeysPerWarp / 8;              // mma n-tiles (8 keys)
 constexpr int kKeysPerLane = kMmaCells / 32;             // keys per lane in the softmax
 constexpr int kRowSub = kMmaCells / 32;                  // passes of 32 key rows that fill one tile
 
-constexpr size_t kSmemBytes = (size_t) (kBlockHeads * kLd + kMmaCells * kLd + kBlockHeads * kPLd) * 2 +
-                              (kDimGroups * (size_t) kBlockHeads * (kMmaCells + 4) + 2 * kBlockHeads) * sizeof(float) +   // sp rows padded by 4
-                              kMmaCells * sizeof(int);
+// The dynamic smem one tile needs. The wide default is 139,776 B, past the 101,376-B per-block opt-in of sm_86 and
+// sm_89, so launch_fused() gives such cards the 32-key tile (87,936 B): the key tile the kernel shipped with.
+constexpr size_t smem_bytes(int cells) {
+    return (size_t) (kBlockHeads * kLd + cells * kLd + kBlockHeads * (cells + 8)) * 2 +
+           ((size_t) kDimGroups * kBlockHeads * (cells + 4) + 2 * kBlockHeads) * sizeof(float) +   // sp rows padded by 4
+           (size_t) cells * sizeof(int);
+}
+constexpr int kNarrowCells = 32;
+constexpr size_t kSmemBytes = smem_bytes(kMmaCells);
+constexpr size_t kSmemNarrow = smem_bytes(kNarrowCells);
 
 static_assert(kWarps % (2 * kDimGroups) == 0, "QK^T warp layout must cover all warps");
 static_assert(kMmaCells % kKeyGroups == 0 && kKeysPerWarp % 8 == 0, "keys per warp must split the tile into n-tiles");
 static_assert(kMmaCells % 32 == 0 && kAttnHeadDim % kDimGroups == 0, "tile/softmax layout");
 static_assert(kSmemBytes <= 163u * 1024u, "dynamic shared memory exceeds the sm_80 per-block limit");
+static_assert(kSmemNarrow <= 99u * 1024u, "the narrow tile must fit the sm_86 per-block limit");
 
 __device__ __forceinline__ void rotate_pair(float& x0, float& x1, float pos, float step, float mscale, bool inverse) {
     float s, c;
@@ -97,9 +105,18 @@ __device__ __forceinline__ void rotate_pair(float& x0, float& x1, float pos, flo
 // - 16 threads/key coalesced 128-bit loads directly from FP8 window (528 B) and FP4 compressed (288 B) rows.
 // - 2x-rate FP16-accumulate MMA (mma.m16n8k16.f16.f16.f16.f16) flushed to FP32 per 32-dim pair (QK^T) and per 16-key
 //   group (PV), hardware __expf softmax, and fused in-register inverse RoPE on dims 448..511.
-template <bool kPacked>
+template <bool kPacked, int Cells>
 __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bool sparse) {
     extern __shared__ __align__(128) unsigned char smraw[];
+    // the tile this instantiation runs: the wide default, or the narrow one for cards whose smem cannot hold it
+    constexpr int kMmaCells = Cells;
+    constexpr int kPLd = kMmaCells + 8;
+    constexpr int kKeysPerWarp = kMmaCells / kKeyGroups;
+    constexpr int kKeyTiles = kKeysPerWarp / 8;
+    constexpr int kKeysPerLane = kMmaCells / 32;
+    constexpr int kRowSub = kMmaCells / 32;
+    static_assert(kMmaCells % kKeyGroups == 0 && kKeysPerWarp % 8 == 0, "keys per warp must split the tile into n-tiles");
+    static_assert(kMmaCells % 32 == 0, "tile/softmax layout");
     constexpr int M = kBlockHeads;
     uint16_t* qh = reinterpret_cast<uint16_t*>(smraw);
     uint16_t* ks = qh + M * kLd;
@@ -402,17 +419,39 @@ void check(const char* what) {
     if (e != cudaSuccess) basalt::throw_runtime("%s: %s", what, cudaGetErrorString(e));
 }
 
-template <bool kPacked>
-void launch_fused(const MqaArgs& a, bool sparse, cudaStream_t s) {
-    static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
+template <bool kPacked, int Cells>
+void launch_tile(const MqaArgs& a, bool sparse, cudaStream_t s, size_t smem, std::atomic<bool>& opt_in) {
     int dev = 0;
     cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 64 || !attr[dev].load(std::memory_order_acquire)) {
-        cudaFuncSetAttribute(mqa_tc_fused_kernel<kPacked>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmemBytes);
-        if (dev >= 0 && dev < 64) attr[dev].store(true, std::memory_order_release);
+    if (dev < 0 || dev >= 64 || !opt_in.load(std::memory_order_acquire)) {
+        cudaFuncSetAttribute(mqa_tc_fused_kernel<kPacked, Cells>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+        if (dev >= 0 && dev < 64) opt_in.store(true, std::memory_order_release);
     }
-    mqa_tc_fused_kernel<kPacked><<<dim3(kAttnHeads / kBlockHeads, a.n_tokens), kThreads, kSmemBytes, s>>>(a, sparse);
+    mqa_tc_fused_kernel<kPacked, Cells><<<dim3(kAttnHeads / kBlockHeads, a.n_tokens), kThreads, smem, s>>>(a, sparse);
     check("mqa_tc_fused");
+}
+
+template <bool kPacked>
+void launch_fused(const MqaArgs& a, bool sparse, cudaStream_t s) {
+    static std::atomic<bool> attr[64];        // the shared-memory opt-in is per device and per tile
+    static std::atomic<bool> attr_narrow[64];
+    static std::atomic<int> tile[64];         // 0: not asked yet, 1: the wide tile, 2: the narrow one
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const int slot = dev >= 0 && dev < 64 ? dev : 0;
+    int t = dev >= 0 && dev < 64 ? tile[slot].load(std::memory_order_acquire) : 0;
+    if (t == 0) {
+        int smem_max = 0;
+        // the narrow tile only on a card that says it holds the narrow one but not the wide one; a card that cannot
+        // answer keeps the wide path, where the launch itself reports what it could not take
+        t = dev >= 0 &&
+                    cudaDeviceGetAttribute(&smem_max, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
+                    smem_max < (int) kSmemBytes && smem_max >= (int) kSmemNarrow
+                ? 2 : 1;
+        if (dev >= 0 && dev < 64) tile[slot].store(t, std::memory_order_release);
+    }
+    if (t == 2) launch_tile<kPacked, kNarrowCells>(a, sparse, s, kSmemNarrow, attr_narrow[slot]);
+    else launch_tile<kPacked, kMmaCells>(a, sparse, s, kSmemBytes, attr[slot]);
 }
 
 }  // namespace
