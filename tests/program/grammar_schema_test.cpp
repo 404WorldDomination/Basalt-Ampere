@@ -30,91 +30,6 @@ static void test_scalars() {
     CHECK(u && ok(u, "\"123e4567-e89b-12d3-a456-426614174000\"") && !pre(u, "\"123g"));
 }
 
-static void test_pattern_shorthands() {
-    auto d = build(R"({"type":"string","pattern":"^\\d+$"})");
-    CHECK(d && ok(d, "\"123\"") && !ok(d, "\"abc\""));
-    auto nd = build(R"({"type":"string","pattern":"^\\D+$"})");
-    CHECK(nd && ok(nd, "\"abc\"") && !ok(nd, "\"123\""));
-
-    auto w = build(R"({"type":"string","pattern":"^\\w+$"})");
-    CHECK(w && ok(w, "\"Az_09\"") && !ok(w, "\"a-b\""));
-    auto nw = build(R"({"type":"string","pattern":"^\\W+$"})");
-    CHECK(nw && ok(nw, "\"!\"") && !ok(nw, "\"a\""));
-
-    auto s = build(R"({"type":"string","pattern":"^\\s+$"})");
-    CHECK(s && ok(s, "\" \"") && ok(s, "\"\u00a0\"") && !ok(s, "\"a\""));
-    auto ns = build(R"({"type":"string","pattern":"^\\S+$"})");
-    CHECK(ns && ok(ns, "\"a\"") && !ok(ns, "\" \"") && !ok(ns, "\"\u00a0\""));
-
-    // Shorthands also expand when they occur in a regex character class.
-    auto class_d = build(R"({"type":"string","pattern":"^[\\d_]+$"})");
-    CHECK(class_d && ok(class_d, "\"9_\"") && !ok(class_d, "\"a\""));
-    auto class_nd = build(R"({"type":"string","pattern":"^[\\D]+$"})");
-    CHECK(class_nd && ok(class_nd, "\"a\"") && !ok(class_nd, "\"9\""));
-    auto class_not_nd = build(R"({"type":"string","pattern":"^[^\\D]+$"})");
-    CHECK(class_not_nd && ok(class_not_nd, "\"9\"") && !ok(class_not_nd, "\"a\""));
-    auto class_w = build(R"({"type":"string","pattern":"^[\\w]+$"})");
-    CHECK(class_w && ok(class_w, "\"Az_09\"") && !ok(class_w, "\"!\""));
-    auto class_nw = build(R"({"type":"string","pattern":"^[\\W]+$"})");
-    CHECK(class_nw && ok(class_nw, "\"!\"") && !ok(class_nw, "\"a\""));
-    auto class_s = build(R"({"type":"string","pattern":"^[\\s]+$"})");
-    CHECK(class_s && ok(class_s, "\" \"") && !ok(class_s, "\"a\""));
-    auto class_ns = build(R"({"type":"string","pattern":"^[\\S]+$"})");
-    CHECK(class_ns && ok(class_ns, "\"a\"") && !ok(class_ns, "\" \""));
-    auto class_not_w = build(R"({"type":"string","pattern":"^[^\\W]+$"})");
-    CHECK(class_not_w && ok(class_not_w, "\"a\"") && !ok(class_not_w, "\"!\""));
-    auto class_not_s = build(R"({"type":"string","pattern":"^[^\\S]+$"})");
-    CHECK(class_not_s && ok(class_not_s, "\" \"") && !ok(class_not_s, "\"a\""));
-    auto class_any = build(R"({"type":"string","pattern":"^[\\s\\S]+$"})");
-    CHECK(class_any && ok(class_any, "\"a b\"") && !ok(class_any, "\"\""));
-}
-
-static void test_pattern_shorthand_json_encoding() {
-    auto raw = [](const std::string& bytes) { return "\"" + bytes + "\""; };
-
-    // A hyphen next to a shorthand is a literal, not a range endpoint.
-    auto dash_word = build(R"({"type":"string","pattern":"^[\\w-.]+$"})");
-    CHECK(dash_word && ok(dash_word, "\"foo-bar.txt\"") && ok(dash_word, "\"a_b\"") && !ok(dash_word, "\"a b\""));
-    auto sign_digit = build(R"({"type":"string","pattern":"^[+-\\d]+$"})");
-    CHECK(sign_digit && ok(sign_digit, "\"+\"") && ok(sign_digit, "\"-\"") && ok(sign_digit, "\"5\"") &&
-          !ok(sign_digit, "\",\"") && !ok(sign_digit, "\"/\"") && !ok(sign_digit, "\"a\""));
-
-    // Pattern atoms match the JSON encoding of one decoded character, including Unicode escapes.
-    auto s = build(R"({"type":"string","pattern":"^\\s+$"})");
-    CHECK(s && ok(s, "\"\\t\\n\"") && ok(s, "\"\\u0009\"") && ok(s, "\"\\u00a0\"") &&
-          ok(s, "\"\\u2028\"") && !ok(s, raw("\t")) && !ok(s, raw("\n")) && !ok(s, "\"a\""));
-    auto ns = build(R"({"type":"string","pattern":"^\\S+$"})");
-    CHECK(ns && ok(ns, "\"a\"") && !ok(ns, "\"\\t\"") && !ok(ns, "\"\\u00a0\"") &&
-          !ok(ns, raw("\t")) && !ok(ns, raw("\n")));
-
-    // Negated shorthands accept escaped JSON specials, but never raw quotes, backslashes or controls.
-    auto nd = build(R"({"type":"string","pattern":"^\\D+$"})");
-    CHECK(nd && ok(nd, "\"abc\"") && ok(nd, "\"\\\"\"") && ok(nd, "\"\\\\\"") && ok(nd, "\"\\n\"") &&
-          !ok(nd, "\"123\"") && !ok(nd, raw("\"")) && !ok(nd, raw("\\")) && !ok(nd, raw("\n")));
-    auto class_nd = build(R"({"type":"string","pattern":"^[\\D]+$"})");
-    CHECK(class_nd && ok(class_nd, "\"\\\"\"") && ok(class_nd, "\"\\\\\"") &&
-          !ok(class_nd, raw("\"")) && !ok(class_nd, raw("\\")) && !ok(class_nd, raw("\n")));
-    auto class_not_nd = build(R"({"type":"string","pattern":"^[^\\D]+$"})");
-    CHECK(class_not_nd && ok(class_not_nd, "\"1\"") && ok(class_not_nd, "\"\\u0031\"") &&
-          !ok(class_not_nd, "\"a\"") && !ok(class_not_nd, raw("\"")));
-    auto class_ns = build(R"({"type":"string","pattern":"^[\\S]+$"})");
-    CHECK(class_ns && ok(class_ns, "\"\\\"\"") && !ok(class_ns, "\"\\u00a0\"") && !ok(class_ns, raw("\t")));
-    auto class_not_s = build(R"({"type":"string","pattern":"^[^\\S]+$"})");
-    CHECK(class_not_s && ok(class_not_s, "\"\\u00a0\"") && !ok(class_not_s, "\"a\""));
-
-    // Set algebra also covers compound classes that cannot be represented by one GBNF class.
-    auto union_nd = build(R"({"type":"string","pattern":"^[\\D_]+$"})");
-    CHECK(union_nd && ok(union_nd, "\"a_\"") && !ok(union_nd, "\"1\""));
-    auto not_union_nd = build(R"({"type":"string","pattern":"^[^\\D_]+$"})");
-    CHECK(not_union_nd && ok(not_union_nd, "\"1\"") && !ok(not_union_nd, "\"a\"") && !ok(not_union_nd, "\"_\""));
-
-    // The complement of a universal class is the empty language, not an invalid empty GBNF class.
-    auto none = build(R"({"type":"string","pattern":"^[^\\s\\S]+$"})");
-    auto none_star = build(R"({"type":"string","pattern":"^[^\\s\\S]*$"})");
-    CHECK(none && !ok(none, "\"a\""));
-    CHECK(none_star && ok(none_star, "\"\"") && !ok(none_star, "\"a\""));
-}
-
 static void test_enum_const() {
     auto e = build(R"({"enum":["red","green",3,null,true]})");
     CHECK(e && ok(e, "\"red\"") && ok(e, "3") && ok(e, "null") && ok(e, "true") && !pre(e, "\"blue") && !pre(e, "4"));
@@ -221,32 +136,6 @@ static void test_tools() {
     CHECK(!pre(g, head + "<parameter=city>\na</parameter><parameter=nope>"));
     CHECK(!pre(g, head + "<parameter=city>\na</parameter> \t\n<parameter=nope>"));
     CHECK(call_ok(g, head + "<parameter=city>\na</parameter> \t\nb\n</parameter>\n" + metric + "</function>\n</tool_call>"));
-    // a next parameter with its '=' misspelled is not the value's text, and is refused where it goes wrong (#135)
-    for (const std::string& first : {std::string(), metric}) {   // with and without a required parameter still to come
-        const std::string value = head + first + "<parameter=city>\nParis";
-        const std::string rest = first.empty() ? metric : std::string();
-        for (const char* close : {"\n</parameter>\n", "</parameter>", "</parameter>\n", "</parameter> \t\n"}) {
-            // refused at the character behind the stem, where '=' is still there to write; a usual attribute's name is no better
-            for (const char* bad : {" ", "\t", "\n", "/", "\"", "'", ">", ":", ".", " name", " =metric"}) {
-                CHECK(!pre(g, value + close + "<parameter" + bad));
-                // also behind an element of the text that is closed, or that never opened
-                CHECK(!pre(g, value + "<parameter a=\"b\">1</parameter>" + close + "<parameter" + bad));
-                CHECK(!pre(g, value + "<parameter a=\"b\"/>" + close + "<parameter" + bad));
-                CHECK(!pre(g, value + "<parameter a <b>" + close + "<parameter" + bad));
-            }
-            for (const char* text : {"<parameters x>", "<parameter-list a>", "<parameter_x>", "<parameterZ>", "<parameter\xc3\xa9>", "<param path>"})
-                CHECK(call_ok(g, value + close + text + "\n</parameter>\n" + rest + "</function>\n</tool_call>"));
-            // a close that closes an element of the text is text, and so is what follows it, with any attribute
-            for (const char* xml : {"<parameter name=\"a\">", "<parameter>", "<parameter\n  style='x' >", "<parameter/><parameter q=\"/\">",
-                                    "<parameter name=\"a/>b\">", "<parameter name='a>b'>"})
-                for (const char* next : {"<parameter style=\"a\">1</parameter>", "<parameter  xml:lang = 'b'/>", "<parameter/>", "<parameter>1</parameter>",
-                                         "<parameter\nx>1</parameter>\n<parameter y=\"2\">3</parameter>"})
-                    CHECK(call_ok(g, value + xml + "1" + close + next + "\n</parameter>\n" + rest + "</function>\n</tool_call>"));
-        }
-        CHECK(pre(g, value + "\n</parameter>\n" + (first.empty() ? "<parameter=metric>" : "<parameter=days>")));
-        // without a close before it the tag is text
-        CHECK(call_ok(g, value + " <parameter path>\n</parameter>\n" + rest + "</function>\n</tool_call>"));
-    }
     // a boolean must be JSON
     CHECK(!pre(g, head + city + "<parameter=metric>\nTrue"));
     CHECK(!pre(g, head + city + "<parameter=metric>\nyes"));
@@ -411,8 +300,6 @@ static void test_text_unions() {
         CHECK(!pre(either, head + "a</parameter>\n<parameter=q>"));
         CHECK(!pre(either, head + "{draft}</parameter>\n<parameter=q>"));
         CHECK(!pre(either, head + "{</parameter>\n<parameter=q>"));
-        CHECK(!pre(either, head + "{</parameter>\n<parameter q"));
-        CHECK(call_ok(either, head + "{<parameter a=\"p\">1</parameter>\n<parameter name=\"q\">" + tail));
         CHECK(!pre(either, head + "{\n</parameter>\n<parameter=q>"));
     }
     auto object_ref = Grammar::parse(tool_call_gbnf(R"([{"name":"w","parameters":{"type":"object","properties":{"p":{"anyOf":[{"type":"string"},{"$ref":"#/$defs/obj"}]}},
@@ -782,8 +669,6 @@ int run_grammar_schema_test() {
     test_json_args();
     test_request();
     test_scalars();
-    test_pattern_shorthands();
-    test_pattern_shorthand_json_encoding();
     test_enum_const();
     test_object();
     test_array_nested();

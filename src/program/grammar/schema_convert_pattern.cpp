@@ -7,8 +7,8 @@ namespace basalt::program::grammar {
 
 namespace {
 
-// Plain GBNF member spellings for shorthand classes. The full ECMAScript \s set, including Unicode
-// whitespace, is defined by shorthand_set(); an empty result means that the escape is not a shorthand.
+// The members of a Perl shorthand character class as GBNF class text: \d is 0-9, \w is A-Za-z0-9_, \s is the
+// ASCII whitespace (space, tab, LF, VT, FF, CR). Empty for any other character.
 std::string shorthand_members(char c) {
     switch (c) {
         case 'd': return "0-9";
@@ -183,17 +183,13 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                 // neighbouring member into an unintended range.
                 bool prev_was_shorthand = false;
                 bool prev_single = false;
-                bool has_negated_shorthand = false;
                 uint32_t prev_cp = 0;
                 while (i < length && sub_pattern[i] != ']') {
                     if (sub_pattern[i] == '\\') {
                         const char next = i + 1 < length ? sub_pattern[i + 1] : '\0';
-                        if (is_shorthand(next) || is_negated_shorthand(next)) {
-                            const bool negated = is_negated_shorthand(next);
-                            const char members = negated ? static_cast<char>(next + 32) : next;
-                            if (!negated) square_brackets += shorthand_members(members);
-                            cs.unite(shorthand_set(members, negated));
-                            has_negated_shorthand |= negated;
+                        if (is_shorthand(next)) {
+                            square_brackets += shorthand_members(next);
+                            cs.unite(shorthand_set(next, false));
                             i += 2;
                             prev_was_shorthand = true;
                             prev_single = false;
@@ -211,8 +207,8 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                         prev_single = true;
                         prev_cp = cp;
                     } else {
-                        const bool next_is_shorthand = i + 2 < length && sub_pattern[i + 1] == '\\' &&
-                            (is_shorthand(sub_pattern[i + 2]) || is_negated_shorthand(sub_pattern[i + 2]));
+                        const bool next_is_shorthand =
+                            i + 2 < length && sub_pattern[i + 1] == '\\' && is_shorthand(sub_pattern[i + 2]);
                         if (sub_pattern[i] == '-' && (prev_was_shorthand || next_is_shorthand)) {
                             square_brackets += "\\-";
                             cs.add('-', '-');
@@ -257,9 +253,9 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                 square_brackets += ']';
                 i++;
                 if (negated) cs.negate();
-                // A negated shorthand or a class with JSON specials needs the escape-aware renderer
-                // so its complement is exact and its string rule cannot cross quotes or raw control bytes.
-                seq.emplace_back((has_negated_shorthand || cs.has_json_specials()) ? charset_to_gbnf(cs) : square_brackets, false);
+                // A class without JSON specials keeps its plain text; one with them needs the escape-aware form
+                // so its string rule cannot cross the closing quote or admit a raw control byte.
+                seq.emplace_back(cs.has_json_specials() ? charset_to_gbnf(cs) : square_brackets, false);
                 last_quantified = false;
             } else if (c == '|') {
                 seq.emplace_back("|", false);
@@ -332,13 +328,11 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                     if (i == length - 1) throw invalid_pattern("trailing backslash");
                     char next = sub_pattern[i + 1];
                     const bool negated = is_negated_shorthand(next);
-                    const char shorthand = negated ? static_cast<char>(next + 32) : next;
-                    if (is_shorthand(shorthand)) {
-                        // A shorthand is one decoded character. Render its JSON encoding as a non-literal atom
-                        // so a following quantifier binds to the complete escape alternative.
-                        CharSet set = shorthand_set(shorthand, negated);
-                        const std::string plain = '[' + std::string(negated ? "^" : "") + shorthand_members(shorthand) + ']';
-                        seq.emplace_back(set.has_json_specials() ? charset_to_gbnf(set) : plain, false);
+                    const std::string members = shorthand_members(negated ? static_cast<char>(next + 32) : next);
+                    if (!members.empty()) {
+                        // One atom like a character class: a quantifier binds to it and join_seq keeps it apart
+                        // from the literals it stands among.
+                        seq.emplace_back(charset_to_gbnf(shorthand_set(negated ? static_cast<char>(next + 32) : next, negated)), false);
                         i += 2;
                         last_quantified = false;
                         continue;
