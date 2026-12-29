@@ -181,6 +181,15 @@ int main() {
     // a short chunk's launches hold its rows only; the long ones are capped
     CHECK(stage_rows(6, 256) == kShortChunk * 6 && stage_rows(6, 1024) == kShortChunk * 6);
     CHECK(stage_rows(6, 2048) == 2048 * 6 && stage_rows(6, 16384) == kStageRows);
+    // a short read planned for itself: one 2048 chunk when the room holds it, and it degrades to the
+    // short chunk (two chunks) when it does not - never to an error
+    CHECK(plan_chunk(d, chunk_bytes(d, 2048, 1500) + kShortMargin, kShortMargin, std::max(kShortChunk, 1500)).chunk
+          == 2048);
+    CHECK(plan_chunk(d, chunk_bytes(d, 1024, 1500) + kShortMargin, kShortMargin, std::max(kShortChunk, 1500)).chunk
+          == kShortChunk);
+    // and a read shorter than the short chunk still plans the short chunk, so its workspaces stay warm
+    CHECK(plan_chunk(d, workspace_bytes(d, kShortChunk) + kShortMargin, kShortMargin, std::max(kShortChunk, 42)).chunk
+          == kShortChunk);
     CHECK(fixed_bytes(d, 1024) < fixed_bytes(d, 4096));
 
     {
