@@ -253,7 +253,7 @@ function init() {
   const src = (x) => `<a href="${esc(x.src.link || x.used)}">${esc(x.src.label)}</a> (${x.n} run${x.n === 1 ? '' : 's'}${x.legacy ? ', legacy' : ''})`;
   $('foot').innerHTML = 'Data: ' + ok.map(src).join(' · ')
     + (bad.length ? ` · <span class="err">could not load: ${bad.map((x) => esc(x.src.label)).join(', ')}</span>` : '')
-    + ' · add a run with <code>basalt-bench --community</code> (see <a href="https://github.com/dunkman/Basalt-Ampere/blob/ampere-sm86/docs/ampere-community.md">docs/ampere-community.md</a>) · benchmark page © 2026 <a href="https://github.com/SVWebo">SVWebo</a> (MIT) · charts by <a href="https://d3js.org">d3</a> (ISC)';
+    + ' · add a run with <code>basalt-bench --community</code> (see <a href="https://github.com/dunkman/Basalt-Ampere/blob/ampere-sm86/docs/ampere-community.md">docs/ampere-community.md</a>) · benchmark page © 2026 <a href="https://github.com/SVWebo">SVWebo</a> (MIT) · charts by <a href="https://d3js.org">d3</a> (ISC) · <a href="https://github.com/sponsors/dunkman">Sponsor Basalt-Ampere</a>';
   draw();
 }
 function sync() { // filters into the address bar, so a view can be linked

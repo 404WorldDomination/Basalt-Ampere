@@ -6,7 +6,7 @@ Thanks to **Sudoeste** for suggesting publishing standalone `sm_86` as its own f
 
 <p align="center"><img src="docs/img/frontend-ampere.gif" alt="Basalt-Ampere v0.11.0 web UI streaming live on RTX 3090" width="760"></p>
 
-Ampere (`sm_86`) issues and benchmarks: [dunkman/Basalt-Ampere Issues](https://github.com/dunkman/Basalt-Ampere/issues) · [Ampere Benchmarks](docs/ampere-benchmarks.md). Ada (`sm_89`) fork: [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada). Upstream project: [basaltllm.com](https://basaltllm.com) and [Discord](https://discord.gg/HMakYWw9G6).
+Ampere (`sm_86`) issues and benchmarks: [dunkman/Basalt-Ampere Issues](https://github.com/dunkman/Basalt-Ampere/issues) · [Ampere Benchmarks](docs/ampere-benchmarks.md) · [Sponsor Basalt-Ampere](https://github.com/sponsors/dunkman). Ada (`sm_89`) fork: [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada). Upstream project: [basaltllm.com](https://basaltllm.com) and [Discord](https://discord.gg/HMakYWw9G6).
 
 ## RTX 3090 (24 GB, `sm_86`) Benchmarks: `llama.cpp` vs. Basalt-Ampere
 
@@ -204,6 +204,10 @@ How a request names a video, and the limits: [video](docs/running.md#video).
   [changelog](docs/changelog/index.md), [contributing](CONTRIBUTING.md).
 - **Coding agents:** In a Basalt checkout, ask your agent to read [AGENTS.md](AGENTS.md) and follow [CONTRIBUTING.md](CONTRIBUTING.md) before changing or benchmarking Basalt.
 
+## Support
+
+If Basalt-Ampere keeps your RTX 30-series, A-series, or A100 cards running fast, you can support ongoing maintenance and hardware testing via [GitHub Sponsors](https://github.com/sponsors/dunkman).
+
 ## Credits
 
 - **Upstream:** [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo (`jesdga95`) and [contributors](https://github.com/jesdga95/basalt/graphs/contributors).
@@ -220,8 +224,7 @@ How a request names a video, and the limits: [video](docs/running.md#video).
   adapters [LPTune-Qwen4-35b-Efficient](https://huggingface.co/latentport/LPTune-Qwen4-35b-Efficient)
   and [LPTune-Qwen3.8-27b-Efficient](https://huggingface.co/latentport/LPTune-Qwen3.8-27b-Efficient).
 
-Thank you to everyone who has [contributed](https://github.com/jesdga95/basalt/graphs/contributors) or
-[sponsored](https://github.com/sponsors/jesdga95) the project.
+Thank you to everyone who has contributed or sponsored [Basalt-Ampere](https://github.com/sponsors/dunkman) and upstream [Basalt](https://github.com/sponsors/jesdga95).
 
 ## License
 
