@@ -1,11 +1,19 @@
 // tests/prefill/moe_mxfp4_i8_v2.cu - standalone gate for src/prefill/moe_mxfp4_i8_v2.cu: random products through the
-// real Product interface, compared value-for-value against a CPU reference. Scales are powers of two so the
-// comparison is exact.  Build and run: tests/prefill/moe_mxfp4_i8_v2.md.  Exit 77 without an sm_80 or newer GPU.
-//   moe_mxfp4_i8_v2_test M N K E seed [u [hexBn] | d | b [iters] | r file.bin]
+// real Product interface.  Every correctness run compares three things: the v2 kernel against a CPU reference built
+// from the same operands, the production kernel it replaces (`mxfp4_run', src/prefill/moe_mxfp4_i8.cu) against that
+// same reference, and v2 against the production kernel.  Scales are powers of two and every 32-column dot is an
+// int32 sum, so all three agree bit for bit: the gate is exact equality, and a non-finite result, a moved bit, or a
+// value that drifted where the reference is near zero all fail.  Exit 77 without an sm_80 or newer GPU.
+// Build and run: tests/prefill/moe_mxfp4_i8_v2.md.
+//   moe_mxfp4_i8_v2_test M N K E seed [u [hexBn] | d | b [iters]]
 //     u [hexBn]: uniform probe (A=1, SA=1, SB=128, Bn=hexBn), prints C[0][0..7] (expect K * value)
 //     d: dump block (0,0,0) step-0 codes/scales and compare against Bn/SB (requires M=N=128, E=1)
-//     r file.bin: replay a product captured from the live engine (cap_*.bin, any path): runs prod and v2, compares
-//       both against the CPU reference decoded from the captured xq/W. ids are remapped to identity.
+//     b [iters]: timing only, against the production kernel (no reference, no gate)
+//   moe_mxfp4_i8_v2_test r file.bin: replay a product captured from the live engine (cap_*.bin, any path): runs prod
+//     and v2, compares both against the CPU reference decoded from the captured xq/W. ids are remapped to identity.
+// A run with no mode is the registered ctest path: it gates two geometries, the default and the narrowest tile the
+// kernel's own contract allows (its row stride must stay 8-byte aligned, so K=256), one multi-step pipeline and one
+// single-step one.
 #include "moe_mxfp4_i8_v2.hpp"
 #include "moe_mxfp4_i8.hpp"
 
@@ -146,26 +154,12 @@ static int replay(const char* fname) {
     return 0;
 }
 
-int main(int argc, char** argv) {
-    setvbuf(stdout, 0, _IONBF, 0);
-    int n_dev = 0;
-    cudaDeviceProp prop{};
-    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1 || cudaGetDeviceProperties(&prop, 0) != cudaSuccess ||
-        prop.major < 8) {   // the kernel stages with cp.async and drives the int8 tensor cores: sm_80 and newer only
-        printf("moe_mxfp4_i8_v2: needs an sm_80 or newer GPU, skipped\n");
-        return 77;
-    }
-    if (argc > 2 && !strcmp(argv[1], "r")) return replay(argv[2]);
-    const int M = argc > 1 ? atoi(argv[1]) : 256;     // gathered token rows (multiple of 128)
-    const int N = argc > 2 ? atoi(argv[2]) : 512;     // weight rows
-    const int K = argc > 3 ? atoi(argv[3]) : 1024;    // weight columns
-    const int E = argc > 4 ? atoi(argv[4]) : 2;       // experts
-    const bool uni = argc > 6 && !strcmp(argv[6], "u");
-    const char iso = argc > 6 && strlen(argv[6]) == 1 && strchr("ast", argv[6][0]) ? argv[6][0] : 0;  // a: rand A; s: rand SA; t: rand SB
-    const bool bench = argc > 6 && !strcmp(argv[6], "b");
-    const bool dump = argc > 6 && !strcmp(argv[6], "d");
-    const int bnb = uni && argc > 7 ? (int) strtol(argv[7], 0, 16) : 0x11;
-    srand(argc > 5 ? atoi(argv[5]) : 7);
+// One product of the gate: the operands, the CPU reference, the v2 kernel, the production kernel it replaces, and the
+// agreement between all three.  Returns 0 when every check agrees and 1 when one of them does not.
+static int run_case(int M, int N, int K, int E, int seed, bool uni, char iso, bool bench, bool dump, int bnb,
+                    int iters) {
+    printf("case %dx%dx%d E=%d seed=%d\n", M, N, K, E, seed);
+    srand(seed);
 
     std::vector<int32_t> bounds(E + 1);
     bounds[0] = 0;
@@ -335,7 +329,6 @@ int main(int argc, char** argv) {
     }
 
     if (bench) {   // bench: v2 vs production mxfp4_run
-        const int iters = argc > 7 ? atoi(argv[7]) : 50;
         cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
         for (int i = 0; i < 3; ++i) mxfp4_v2_run(p, 0);
         cudaEventRecord(e0);
@@ -350,6 +343,7 @@ int main(int argc, char** argv) {
         const double fl = 2.0 * M * N * K;
         printf("bench %dx%dx%d E=%d: v2 %8.1f us (%6.1f TOPS)  prod %8.1f us (%6.1f TOPS)  speedup %.2fx\n",
                M, N, K, E, ms_v2 * 1e3, fl / (ms_v2 * 1e-3) / 1e12, ms_pr * 1e3, fl / (ms_pr * 1e-3) / 1e12, ms_pr / ms_v2);
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
         return 0;
     }
     mxfp4_v2_run(p, 0);
@@ -372,17 +366,99 @@ int main(int argc, char** argv) {
             printf("C[%d][0..3] = %.1f %.1f %.1f %.1f  expect %.1f\n", mm, C[(size_t) mm * N], C[(size_t) mm * N + 1], C[(size_t) mm * N + 2], C[(size_t) mm * N + 3], ex2);
         }
     }
+
+    // the production kernel on the same operands, into a buffer of its own: the parity v2 claims with the path it replaces
+    float* dC1 = nullptr;
+    cudaMalloc(&dC1, Cref.size() * 4);
+    cudaMemset(dC1, 0x7F, Cref.size() * 4);
+    gpu_err("parity alloc");
+    p.dst = dC1;
+    mxfp4_run(p, 0);
+    cudaDeviceSynchronize();
+    gpu_err("run prod");
+    std::vector<float> C1(Cref.size());
+    cudaMemcpy(C1.data(), dC1, C1.size() * 4, cudaMemcpyDeviceToHost);
+
     std::vector<char> touched(Cref.size() / N, 0);
     for (int r = 0; r < M; ++r) touched[ids[r]] = 1;
-    double maxa = 0, maxr = 0; size_t am = 0;
+
+    // One kernel's rows against the CPU reference.  A non-finite row fails on its own: NaN is neither above nor
+    // below a bound, so it has to be named.  The bound is absolute while the reference sits near zero, where a
+    // ratio says nothing, and relative everywhere else.
+    int rc = 0;
+    size_t ntouched = 0;
+    for (char t : touched) ntouched += t != 0;
+    auto against_ref = [&](const char* name, const std::vector<float>& G) {
+        double maxa = 0, maxr = 0;
+        size_t am = 0, bad = 0, nonfinite = 0;
+        for (size_t i = 0; i < G.size(); ++i) {
+            if (!touched[i / N]) continue;
+            const double ref = Cref[i];
+            if (!std::isfinite(G[i]) || !std::isfinite(ref)) {
+                if (nonfinite++ < 4)
+                    printf("  %s non-finite at m=%zu n=%zu: got %.6e ref %.6e\n", name, i / N, i % N, G[i], ref);
+                continue;
+            }
+            const double a = fabs((double) G[i] - ref);
+            if (G[i] != Cref[i]) ++bad;
+            if (a > maxa) { maxa = a; am = i; }
+            maxr = std::max(maxr, a / std::max(1.0, fabs(ref)));
+        }
+        printf("int8_%s %dx%dx%d E=%d: max abs %.3e  max rel %.3e  exact %zu/%zu  %s", name, M, N, K, E, maxa, maxr,
+               ntouched - bad, ntouched, nonfinite ? "FAIL" : (bad ? "FAIL" : "PASS"));
+        if (nonfinite) printf("   non-finite rows: %zu", nonfinite);
+        else if (bad) printf("   argmax m=%zu n=%zu C=%.6e Cref=%.6e", am / N, am % N, G[am], Cref[am]);
+        printf("\n");
+        return (nonfinite || bad) ? 1 : 0;
+    };
+    rc |= against_ref("v2", C);
+    rc |= against_ref("prod", C1);
+
+    // v2 against the production kernel: the same sums in the same order, so the same bits.
+    double maxd = 0;
+    size_t diff = 0;
     for (size_t i = 0; i < C.size(); ++i) {
         if (!touched[i / N]) continue;
-        const double a = fabs((double) C[i] - Cref[i]);
-        if (a > maxa) { maxa = a; am = i; }
-        if (fabs(Cref[i]) > 1e-6) maxr = std::max(maxr, a / fabs((double) Cref[i]));
+        if (!std::isfinite(C[i]) || !std::isfinite(C1[i]) || C[i] != C1[i]) {
+            if (diff++ < 4)
+                printf("  v2 vs prod at m=%zu n=%zu: v2 %.6e prod %.6e\n", i / N, i % N, C[i], C1[i]);
+        }
+        maxd = std::max(maxd, fabs((double) C[i] - (double) C1[i]));
     }
-    printf("int8_v2 %dx%dx%d E=%d: max abs %.3e  max rel %.3e  %s", M, N, K, E, maxa, maxr, maxr < 1e-6 ? "PASS" : "FAIL");
-    if (maxr >= 1e-6) printf("   argmax m=%zu n=%zu C=%.6e Cref=%.6e", am / N, am % N, C[am], Cref[am]);
-    printf("\n");
-    return maxr < 1e-6 ? 0 : 1;
+    printf("int8_parity v2 vs prod %dx%dx%d E=%d: max abs %.3e  exact %zu/%zu  %s\n", M, N, K, E, maxd,
+           ntouched - diff, ntouched, diff ? "FAIL" : "PASS");
+    return rc | (diff ? 1 : 0);
+}
+
+int main(int argc, char** argv) {
+    setvbuf(stdout, 0, _IONBF, 0);
+    int n_dev = 0;
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1 || cudaGetDeviceProperties(&prop, 0) != cudaSuccess ||
+        prop.major < 8) {   // the kernel stages with cp.async and drives the int8 tensor cores: sm_80 and newer only
+        printf("moe_mxfp4_i8_v2: needs an sm_80 or newer GPU, skipped\n");
+        return 77;
+    }
+    if (argc > 2 && !strcmp(argv[1], "r")) return replay(argv[2]);   // a capture, on its own: no dimensions
+    const int M = argc > 1 ? atoi(argv[1]) : 256;     // gathered token rows (multiple of 128)
+    const int N = argc > 2 ? atoi(argv[2]) : 512;     // weight rows
+    const int K = argc > 3 ? atoi(argv[3]) : 1024;    // weight columns
+    const int E = argc > 4 ? atoi(argv[4]) : 2;       // experts
+    const bool uni = argc > 6 && !strcmp(argv[6], "u");
+    const char iso = argc > 6 && strlen(argv[6]) == 1 && strchr("ast", argv[6][0]) ? argv[6][0] : 0;  // a: rand A; s: rand SA; t: rand SB
+    const bool bench = argc > 6 && !strcmp(argv[6], "b");
+    const bool dump = argc > 6 && !strcmp(argv[6], "d");
+    const int bnb = uni && argc > 7 ? (int) strtol(argv[7], 0, 16) : 0x11;
+    const int seed = argc > 5 ? atoi(argv[5]) : 7;
+    const int iters = argc > 7 ? atoi(argv[7]) : 50;
+
+    // a named mode, or an explicit geometry, is one product the caller asked for
+    if (argc > 1)
+        return run_case(M, N, K, E, seed, uni, iso, bench, dump, bnb, iters);
+
+    // the registered path: the wide pipeline and the narrowest tile the kernel's contract allows.  K must stay a
+    // multiple of 256 - an expert row is KB*17 bytes and the kernel's stage windows assume that stride is 8-aligned.
+    int rc = run_case(M, N, K, E, seed, false, 0, false, false, 0x11, iters);
+    rc |= run_case(256, 512, 256, 2, seed + 1, false, 0, false, false, 0x11, iters);
+    return rc;
 }
