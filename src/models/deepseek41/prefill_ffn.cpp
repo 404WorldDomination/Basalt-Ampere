@@ -419,7 +419,7 @@ bool PrefillFfnImpl::stage_next(int il, std::string& err) {
     const size_t stride = staged_stride(layer);
     for (int i = 0; i < prefillp::EarlyExperts::kSlots; ++i) {
         Stage& b = stage_[(launch_ + i / kStageExperts) & 1];
-        early_.slots[i] = {-1, nullptr, b.blobs + stride * (size_t) (i % kStageExperts)};
+        early_.slots[i] = {-1, nullptr, b.blobs + stride * (size_t) (i % kStageExperts), i / kStageExperts};
     }
     int n = 0;
     auto issue = [&](int e) {
@@ -435,8 +435,9 @@ bool PrefillFfnImpl::stage_next(int il, std::string& err) {
         if (n == count) break;
         if (!issue(e)) return false;
     }
-    for (int e = 0; e < g_.n_expert && n < count; ++e)
-        if (!std::binary_search(recent.begin(), recent.end(), e) && !issue(e)) return false;
+    if (prefillp::EarlyExperts::pad())
+        for (int e = 0; e < g_.n_expert && n < count; ++e)
+            if (!std::binary_search(recent.begin(), recent.end(), e) && !issue(e)) return false;
     if (n) early_layer_ = il + 1;
     return true;
 }

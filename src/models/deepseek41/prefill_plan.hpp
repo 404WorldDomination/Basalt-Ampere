@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <cstdlib>
 
 namespace basalt::models::deepseek41::prefillp {
 
@@ -116,12 +117,25 @@ inline bool iq_prefill_allowed(int cards, bool is_exl3, bool per_expert) {
 struct EarlyExperts {
     static constexpr int kSlots = 2 * kStageExperts;
     // An early copy uses the layer's blob size. A per-expert layout can pack a smaller blob at the end of RAM.
-    static int limit(int rows, bool per_expert) { (void) rows; (void) per_expert; return 0; }
+    // BASALT_R1_SPEC=1 turns the speculative staging on: every slot a `recent_` entry can fill is issued during
+    // the previous layer's attention, where the H2D link idles. The R0 probe measured that set at h~0.56 of a
+    // layer's RAM bytes with a ~660 MB/layer spec budget; padding the rest with low ids (the old plan) wasted
+    // 2x the link, so `pad` stays off and only `recent_` entries are staged.
+    static int limit(int rows, bool per_expert) {
+        (void) rows; (void) per_expert;
+        static const int n = [] {
+            const char* e = std::getenv("BASALT_R1_SPEC");
+            return e && e[0] != '\0' && e[0] != '0' ? kSlots : 0;
+        }();
+        return n;
+    }
+    static bool pad() { return false; }
 
     struct Slot {
         int expert = -1;
         const uint8_t* src = nullptr;
         uint8_t* dst = nullptr;
+        int region = 0;   // the staging buffer this slot's dst lives in; a slot may only serve its own group
 
         bool ready(uint64_t group, int e, const uint8_t* pinned) const {
             return group < 2 && expert == e && src == pinned;
@@ -144,10 +158,14 @@ struct EarlyExperts {
             const auto it = std::lower_bound(used.begin(), end, s.expert);
             if (it != end && *it == s.expert) {
                 const int i = (int) (it - used.begin());
+                // A hit may only land in the group whose buffer holds its bytes: group 0's compute waits on its
+                // own copied event, and nothing orders it against the other buffer's early copies.
+                if ((i >= first) == (s.region != 0)) {
                 Slot& dest = ordered[i < first ? i : kStageExperts + i - first];
                 if (!dest.src) {
                     dest = s;
                     continue;
+                }
                 }
             }
             spare[n++] = s.dst;
