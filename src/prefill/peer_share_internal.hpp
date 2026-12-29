@@ -7,6 +7,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
+#include "basalt/log.hpp"
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -126,6 +127,35 @@ struct PeerShare::Impl {
     std::vector<const uint8_t*> prepared_blobs;
     std::vector<uint32_t> tok_stamp;
     uint32_t tok_gen = 0;
+
+    // BASALT_PEER_PROF=1: per-layer peer phases, sampled one layer late so the worker never waits.
+    bool prof_ = false;
+    struct PrevEv {
+        cudaEvent_t q0 = nullptr, q1 = nullptr;   // main: quantize span
+        cudaEvent_t i0 = nullptr, i1 = nullptr;   // peer: input H2D span
+        cudaEvent_t c1 = nullptr;                 // peer: compute end
+        cudaEvent_t d0 = nullptr;                 // peer: d_acc D2H end
+        cudaEvent_t h0 = nullptr, h1 = nullptr;   // main: acc H2D span
+        int n = 0;
+    };
+    PrevEv prev_{};
+    bool prev_valid_ = false;
+    void prof_sample() {
+        if (!prev_valid_ || cudaEventQuery(prev_.h1) != cudaSuccess) return;
+        float q = 0, i = 0, c = 0, e = 0, h = 0;
+        if (cudaEventElapsedTime(&q, prev_.q0, prev_.q1) != cudaSuccess ||
+            cudaEventElapsedTime(&i, prev_.i0, prev_.i1) != cudaSuccess ||
+            cudaEventElapsedTime(&c, prev_.i1, prev_.c1) != cudaSuccess ||
+            cudaEventElapsedTime(&e, prev_.c1, prev_.d0) != cudaSuccess ||
+            cudaEventElapsedTime(&h, prev_.h0, prev_.h1) != cudaSuccess) { (void) cudaGetLastError(); }
+        else
+            basalt::log::info("basalt deepseek41", "PEERPROF n=%d quant=%.1f in=%.1f compute=%.1f d2h=%.1f h2d=%.1f",
+                              prev_.n, q, i, c, e, h);
+        cudaEvent_t* all[8] = {&prev_.q0, &prev_.q1, &prev_.i0, &prev_.i1, &prev_.c1, &prev_.d0, &prev_.h0, &prev_.h1};
+        for (cudaEvent_t* ev : all)
+            if (*ev) { cudaEventDestroy(*ev); *ev = nullptr; }
+        prev_valid_ = false;
+    }
 
     // The second card's calls are issued by a thread of its own: when its queues are full a call waits, and the main card's
     // thread must not.

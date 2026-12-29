@@ -208,6 +208,9 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
                 std::vector<int>& used, Share& s, int32_t* map_h, void* stream, std::string& err, void* input_ready_event) {
     const int K = g_.n_used;
     const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
+    prof_ram_ = prof_take_ = prof_peer_exp_ = prof_main_exp_ = 0;
+    prof_cpu_rows_ = prof_main_rows_ = prof_peer_rows_ = 0;
+    prof_main_bytes_ = 0.0;
     if ((int64_t) T * K >= prefillp::kAheadPairs) return true;
     int pinned = 0;
     for (int e : used) pinned += tier_->locate(tl, e).pinned != nullptr;
@@ -316,11 +319,26 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
         std::vector<int64_t> ram_rows;
         for (int e : ram) ram_rows.push_back((int64_t) by[(size_t) e].size());
         const int take = peer_count(tl, ram_rows, main_rows, main_bytes, peer_rows, T, /*use_lead=*/false);
+        prof_ram_ = (int) ram.size();
+        prof_take_ = take;
+        prof_main_rows_ = main_rows;
+        prof_peer_rows_ = peer_rows;
+        prof_main_bytes_ = main_bytes;
+        if (il == tier_lo_) {
+            const prefill::ShareRates* rr = tier_ ? tier_->share_rates_for(tl) : nullptr;
+            basalt::log::info("basalt deepseek41", "PLANSHARE il=%d T=%d K=%d ram=%zu main_rows=%lld peer_rows=%lld take=%d link0=%.2f link1=%.2f rows0=%.0f rows1=%.0f active=%d",
+                il, T, K, ram.size(), (long long) main_rows, (long long) peer_rows, take,
+                rr ? rr->link0 : -1.0, rr ? rr->link1 : -1.0, rr ? rr->rows0 : -1.0, rr ? rr->rows1 : -1.0,
+                active_share(tl) != nullptr);
+        }
         peer.insert(peer.end(), ram.begin(), ram.begin() + take);
         for (int e : peer) stays[(size_t) e] = 1;
     }
     if (cpu.pair.empty() && peer.empty()) return true;
     used.erase(std::remove_if(used.begin(), used.end(), [&](int e) { return stays[(size_t) e] != 0; }), used.end());
+    prof_main_exp_ = (int) used.size();
+    prof_peer_exp_ = (int) peer.size();
+    prof_cpu_rows_ = (int64_t) cpu.pair.size();
     int64_t at = 0;
     for (int e : used) at += (int64_t) by[(size_t) e].size();
     if (!peer.empty()) {
@@ -404,6 +422,12 @@ void PrefillFfnImpl::plan_peer() {
         }
         const int take = peer_count(l, std::vector<int64_t>(ram.size(), each), main_rows, main_bytes, peer_rows,
                                     layer_tokens_[(size_t) l], /*use_lead=*/true);
+        if (l == 0) {
+            const prefill::ShareRates* rr = tier_ ? tier_->share_rates_for(0) : nullptr;
+            basalt::log::info("basalt deepseek41", "PEERPLAN l=0 T=%lld ram=%zu each=%lld main_rows=%lld peer_rows=%lld take=%d link0=%.2f link1=%.2f rows0=%.0f rows1=%.0f",
+                (long long) layer_tokens_[(size_t) l], ram.size(), (long long) each, (long long) main_rows, (long long) peer_rows, take,
+                rr ? rr->link0 : -1.0, rr ? rr->link1 : -1.0, rr ? rr->rows0 : -1.0, rr ? rr->rows1 : -1.0);
+        }
         for (int i = 0; i < take; ++i) on_peer_[(size_t) l][(size_t) ram[(size_t) i]] = 1;
     }
 }

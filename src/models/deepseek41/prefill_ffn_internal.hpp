@@ -356,6 +356,22 @@ private:
     bool acquire_bank(size_t bank, std::string& err);
     const uint8_t* file_request(int il, int expert, size_t index, std::vector<core::FileReads::Blob>& reads);
     std::vector<std::unique_ptr<StqPeerPrefill>> stq_peers_;   // one per second card (--gpu-mode peer); null where open failed
+    // BASALT_FFN_PROF=1: per-layer FFN breakdown (diagnostics only, guarded by the env var)
+    bool ffn_prof_ = false, ffn_ev_ok_ = false;
+    cudaEvent_t ffn_ev_[8] = {};
+    int prof_ram_ = 0, prof_take_ = 0, prof_peer_exp_ = 0, prof_main_exp_ = 0;
+    int64_t prof_cpu_rows_ = 0, prof_main_rows_ = 0, prof_peer_rows_ = 0;
+    double prof_main_bytes_ = 0.0;
+    void ffn_mark(int i, cudaStream_t st) {
+        if (!ffn_prof_ || !ffn_ev_ok_) return;
+        if (cudaEventRecord(ffn_ev_[i], st) != cudaSuccess) cudaGetLastError();
+    }
+    float ffn_ms(int a, int b) {
+        if (!ffn_prof_ || !ffn_ev_ok_) return 0.f;
+        float ms = 0.f;
+        if (cudaEventElapsedTime(&ms, ffn_ev_[a], ffn_ev_[b]) != cudaSuccess) { cudaGetLastError(); return 0.f; }
+        return ms;
+    }
 };
 
 }  // namespace basalt::models::deepseek41

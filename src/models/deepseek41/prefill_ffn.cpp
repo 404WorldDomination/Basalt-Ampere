@@ -2,7 +2,10 @@
 #include "models/deepseek41/prefill_ffn_internal.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <iterator>
+
+#include "basalt/core/gpu_mem_info.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -46,6 +49,7 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     if (x_f16_ev_) cudaEventDestroy(x_f16_ev_);
     if (ids_st_) cudaStreamDestroy(ids_st_);
     if (copy_) cudaStreamDestroy(copy_);
+    for (cudaEvent_t e : ffn_ev_) if (e) cudaEventDestroy(e);
     for (void* p : dev_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
 }
@@ -274,6 +278,15 @@ bool PrefillFfnImpl::init(std::string& err) {
             stq_peers_[c] = std::move(sp);
         }
     }
+    {
+        const char* pe = std::getenv("BASALT_FFN_PROF");
+        ffn_prof_ = pe != nullptr && pe[0] != '0';
+        if (ffn_prof_) {
+            ffn_ev_ok_ = true;
+            for (cudaEvent_t& e : ffn_ev_)
+                if (cudaEventCreate(&e) != cudaSuccess) { ffn_ev_ok_ = false; cudaGetLastError(); }
+        }
+    }
     return true;
 }
 
@@ -357,6 +370,7 @@ static bool stage_ok(cudaError_t rc, std::string& err) {
 bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err) {
     core::OnDevice here(device_);
     cudaStream_t st = (cudaStream_t) stream;
+    ffn_mark(6, st);
     if (ids_staged_layer_ >= 0 && !stage_ok(cudaEventSynchronize(ids_ev_out_), err)) return false;
     ids_staged_layer_ = -1;
     ids_x_f16_ready_ = false;
@@ -388,6 +402,7 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
         if (!stage_ok(cudaEventRecord(x_f16_ev_, st), err)) return false;
         ids_x_f16_ready_ = true;
     }
+    ffn_mark(7, st);
     return true;
 }
 
@@ -467,6 +482,7 @@ bool PrefillFfnImpl::plan_routed(int il, int T, const int32_t* ids, const float*
     std::vector<int> used;
     for (int e = 0; e < g_.n_expert; ++e)
         if (!by[(size_t) e].empty()) used.push_back(e);
+    if (il == tier_lo_) basalt::log::info("basalt deepseek41", "ROUTED il=%d T=%d K=%d ahead=%d tier=%d", il, T, K, 0, tier_ != nullptr);
     auto sh = std::make_unique<Share>();
     const cudaEvent_t input_ready = staged ? ids_ev_in_ : nullptr;
     if (tier_ && !plan_share(il, T, x, w, by, used, *sh, map_h, stream, err, input_ready)) return false;
@@ -549,6 +565,8 @@ bool PrefillFfnImpl::plan_routed(int il, int T, const int32_t* ids, const float*
 bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
             std::string& err) {
     core::OnDevice here(device_);
+    cudaStream_t pst = (cudaStream_t) stream;
+    ffn_mark(0, pst);
     namespace mmq = basalt::prefill::mmq;
     namespace iq = basalt::prefill::iq;
     const int K = g_.n_used;
@@ -658,6 +676,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         }
         for (int e = 0; e < g_.n_expert; ++e)
             if (!by[(size_t) e].empty()) used.push_back(e);
+        if (il == tier_lo_) basalt::log::info("basalt deepseek41", "ROUTED il=%d T=%d K=%d ahead=%d tier=%d", il, T, K, (int) ahead_, tier_ != nullptr);
         pshare = std::make_unique<Share>();
         if (tier_ && !plan_share(il, T, x, w, by, used, *pshare, map_h, stream, err, input_ready)) return false;
     }
@@ -842,18 +861,29 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     }
     if (!files_.experts.empty() && !stage_ok(cudaEventRecord(ring_free_, copy_), err)) return false;
     // The other card reuses the pinned staging once these copies finish.
+    ffn_mark(1, st);
     if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1 && !stage_ok(cudaStreamSynchronize(copy_), err)) return false;
     if (!finish_share(share, stream, err)) return false;
     if (m_.cards() > 1 && (run_layers_ <= 0 || il == tier_lo_ + run_layers_ - 1) && !wait_cpu_rows(err))
         return false;
+    ffn_mark(2, st);
     if (!stage_ok(cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st), err) ||
         !stage_ok(cudaEventRecord(h_done_[buf], st), err)) return false;
     weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st, share.peer_acc);
+    ffn_mark(3, st);
+    if (ffn_prof_ && ffn_ev_ok_ && cudaEventSynchronize(ffn_ev_[3]) == cudaSuccess) {
+        basalt::log::info("basalt deepseek41",
+            "FFNPROF il=%d T=%d prepare=%.1f shared=%.1f loop=%.1f share=%.1f sum=%.1f total=%.1f ram=%d take=%d main_exp=%d peer_exp=%d cpu_rows=%lld main_rows=%lld peer_rows=%lld main_mb=%.0f",
+            il, T, ffn_ms(6, 7), ffn_ms(4, 5), ffn_ms(0, 1), ffn_ms(1, 2), ffn_ms(2, 3), ffn_ms(0, 3),
+            prof_ram_, prof_take_, prof_main_exp_, prof_peer_exp_, (long long) prof_cpu_rows_,
+            (long long) prof_main_rows_, (long long) prof_peer_rows_, prof_main_bytes_ / 1048576.0);
+    } else if (ffn_prof_) cudaGetLastError();
     return stage_next(il, err);
 }
 
 bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* stream, std::string& err) {
     core::OnDevice here(device_);
+    ffn_mark(4, (cudaStream_t) stream);
     auto Tn = [&](const char* s) { return m_.tensor(il, s); };
     const DevTensor *gt = Tn("ffn_gate_shexp.weight"), *up = Tn("ffn_up_shexp.weight"), *dn = Tn("ffn_down_shexp.weight");
     if (!gt || !up || !dn) {
@@ -896,6 +926,7 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
         }
         if (ops_) ops_->adapt_chunk(il, At::DownAfter, out + (size_t) t0 * n, out + (size_t) t0 * n, nc, stream);
     }
+    ffn_mark(5, (cudaStream_t) stream);
     return true;
 }
 

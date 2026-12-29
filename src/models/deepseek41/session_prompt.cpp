@@ -337,6 +337,12 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         plan_t = tokens;
         fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
     }
+    basalt::log::info("basalt deepseek41", "FIT tokens=%d free=%.2fGiB margin=%.2fGiB floor=%.2fGiB chunk8192=%.2fGiB chunk16384=%.2fGiB ahead=%.2fGiB n_embd=%lld n_used=%lld n_ff=%lld blob=%llu attn_fixed=%llu attn_tok=%llu engram_cols=%lld engram_row=%llu fit=%d",
+        tokens, free_b/1073741824.0, margin/1073741824.0, floor_b/1073741824.0,
+        prefillp::chunk_bytes(d,8192,tokens)/1073741824.0, prefillp::chunk_bytes(d,16384,tokens)/1073741824.0,
+        prefillp::ahead_bytes(d)/1073741824.0, (long long)d.n_embd, (long long)d.n_used, (long long)d.n_ff_exp,
+        (unsigned long long)d.expert_blob_bytes, (unsigned long long)d.attn_fixed_bytes, (unsigned long long)d.attn_token_bytes,
+        (long long)d.engram_cols, (unsigned long long)d.engram_row_bytes, fit.chunk);
     if (!fit.chunk) {
         err = "deepseek41: " + fit.error;
         return false;
