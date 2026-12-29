@@ -411,7 +411,8 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
     }
     const int64_t w_count = use_reduce ? reduce->w_count : 0;
     float* const acc_dst = use_reduce ? reduce->acc_dst : nullptr;
-    if (std::getenv("BASALT_FFN_PROF")) {
+    const char* fprof = std::getenv("BASALT_FFN_PROF");
+    if (fprof && fprof[0] != '0') {   // the same reading as the FFN's: a present `0` is off
         size_t fb = 0, tb = 0;
         { core::OnDevice od(m.peer); cudaMemGetInfo(&fb, &tb); }
         basalt::log::info(d.log_area, "PEERSHARE n=%d r=%lld all_pairs=%d reduce=%d prepared=%d groups=%zu acc_mb=%.0f free_peer_mb=%.0f stages=%d lexp=%d lrows=%lld bufs=%d",
