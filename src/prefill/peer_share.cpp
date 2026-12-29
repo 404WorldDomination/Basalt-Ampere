@@ -426,6 +426,7 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
             const core::OnDevice od(i < 4 ? m.main : m.peer);
             if (cudaEventCreate(all[i]) != cudaSuccess) { (void) cudaGetLastError(); m.prof_ = false; }
         }
+        if (!m.prof_) m.drop_events(cur);   // a half-built set is no one else's to free
         cur.n = n_tokens;
     }
     if (r > 0) {   // the layer's activations to the peer directly (P2P) or via mapped host memory
@@ -614,7 +615,11 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
         m.note_err(cudaGetLastError());
         if (prof) {
             m.prof_sample();
-            if (use_reduce) { m.prev_ = cur; m.prev_valid_ = true; }
+            if (use_reduce) {
+                m.drop_events(m.prev_);   // a set the sample above left unread is still ours: cur replaces it
+                m.prev_ = cur;
+                m.prev_valid_ = true;
+            }
         }
     });
     return true;
