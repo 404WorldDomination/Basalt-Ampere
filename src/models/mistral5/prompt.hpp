@@ -74,6 +74,10 @@ public:
     static constexpr int kMinChunk = 512;
     static constexpr uint64_t kStageRoom = 32ull << 20;   // beside the staging's own bytes: its zeroed page and the allocation's granule
     static constexpr uint64_t kMargin = 256ull << 20;     // beside the path's own bytes: the products' launch scratch
+    static constexpr bool kPreSm89 = BASALT_CUDA_CC < 89;
+    static constexpr int64_t kInt8Rows = 8192;
+    static constexpr int64_t kGdpRows = 4096;
+    static constexpr int64_t kDenseBytes = 128ll << 20;
 
     explicit PromptPath(Mistral5Model& m);
     ~PromptPath();

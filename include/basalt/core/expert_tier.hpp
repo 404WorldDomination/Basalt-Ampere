@@ -158,10 +158,7 @@ public:
     /// towards the request. Use it after the final lend and finish using it before reclaim() or lend_all().
     /// `preserve` estimates the bytes at the beginning of a scratch loan worth saving displaced copies in.
     /// The first `staged_layers` can also use copies farther into the loan before scratch overwrites them.
-    /// The fifth argument, `allow_partial`, gives up every slot it can and returns true when it freed any room;
-    /// it is independent of `scratch`, so the prompt path can keep its staging in the room it gets.
-    bool lend(uint64_t bytes, bool scratch = false, uint64_t preserve = 0, int staged_layers = 0,
-              bool allow_partial = false);
+    bool lend(uint64_t bytes, bool scratch = false, uint64_t preserve = 0, int staged_layers = 0);
     /// A displaced expert that lies entirely in the first `untouched` bytes of the mapped scratch loan.
     /// The caller may read it until those bytes are used for scratch or the loan ends.
     const uint8_t* lent_copy(int layer, int expert, uint64_t untouched) const;

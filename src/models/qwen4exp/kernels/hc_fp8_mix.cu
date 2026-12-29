@@ -409,7 +409,7 @@ AdaScratch ada_scratch(bool allocate) {
             s.lo = reinterpret_cast<float*>(base + norm_bytes);
         }
     }
-    if (s.normalized == nullptr) {
+    if (s.normalized == nullptr && !allocate) {
         basalt::log::error("basalt", "hc read: no VRAM for the reads' scratch on CUDA%d", dev);
         std::abort();
     }
@@ -687,10 +687,16 @@ __global__ void __launch_bounds__(32 * kAdaUpWarps) ada_up_mix_fp8_kernel(const 
 }
 }  // namespace
 
-void hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales) {
-    ada_scratch(true);
+std::uint64_t hc_fp8_mix_scratch_bytes() {
+    return (std::size_t) kAdaMaxColumns * kAdaTotal * sizeof(Bf) +
+           (std::size_t) kAdaMaxColumns * kAdaRank * sizeof(float);
+}
+
+bool hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales) {
+    if (ada_scratch(true).normalized == nullptr) return false;
     std::lock_guard<std::mutex> lock(g_mu);
     g_copies[w] = Fp8Copy{codes, scales};
+    return true;
 }
 
 bool hc_fp8_mix_has(const void* w) {

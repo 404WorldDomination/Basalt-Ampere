@@ -882,6 +882,14 @@ void gdn_recurrence_bf16(float* state, float* history, const uint16_t* qkv, cons
                                                nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
 }
 
+void gdn_recurrence_bf16_to_f16(float* state, float* history, const uint16_t* qkv, const float* conv_w,
+                               const float* gate, const float* beta, const uint16_t* z, const float* gamma,
+                               float eps, void* work, void* y, uint16_t* out, int64_t T, void* stream,
+                               GdnGate act, int v_heads) {
+    gdn_recurrence_bf16(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, y, T, stream, act,
+                        nullptr, nullptr, nullptr, nullptr, v_heads, nullptr, nullptr, out);
+}
+
 void gdn_prompt_warm() {
     cudaFuncAttributes a;
     (void) cudaFuncGetAttributes(&a, gdn_gates_kernel<32>);

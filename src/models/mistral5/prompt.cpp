@@ -37,13 +37,7 @@ namespace mx = basalt::prefill::mxfp8;
 
 namespace {
 
-constexpr int kTypeMxfp4 = 39;
-constexpr bool kPreSm89 = BASALT_CUDA_CC < 89;
-constexpr int64_t kInt8Rows = 8192;
-constexpr int64_t kGdpRows = 4096;   // bounded FP32/q8_1 rows for the below-sm_89 GDP gate
-constexpr int64_t kDenseBytes = 128ll << 20;
-
-int64_t gdp_row_cap(int rows) { return std::min<int64_t>(rows, kGdpRows); }
+int64_t gdp_row_cap(int rows) { return std::min<int64_t>(rows, PromptPath::kGdpRows); }
 size_t gdp_norm_bytes(int rows, int64_t cols) { return (size_t) rows * cols * sizeof(float); }
 size_t gdp_codes_bytes(int rows, int64_t cols) { return (size_t) rows * (cols / 32) * 36; }
 

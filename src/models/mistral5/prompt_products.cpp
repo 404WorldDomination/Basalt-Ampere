@@ -27,16 +27,9 @@
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
-namespace d16 = basalt::prefill::dense_f16;
+namespace d16 = basalt::prefill::dense16;
 namespace mmq = basalt::prefill::mmq;
 namespace mx = basalt::prefill::mxfp8;
-
-namespace {
-constexpr bool kPreSm89 = BASALT_CUDA_CC < 89;
-constexpr int kTypeMxfp4 = 39;
-constexpr int64_t kInt8Rows = 8192;
-constexpr int64_t kDenseBytes = 128ll << 20;
-}  // namespace
 
 mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
     mx::Product p;
