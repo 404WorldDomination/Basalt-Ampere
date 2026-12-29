@@ -331,7 +331,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
         const int take = peer_count(tl, ram_rows, main_rows, main_bytes, peer_rows, T, /*use_lead=*/false);
         prof_ram_ = (int) ram.size();
         prof_take_ = take;
-        if (il == tier_lo_) {
+        if (ffn_prof_ && il == tier_lo_) {   // BASALT_FFN_PROF: the planning lines are diagnostics, not a log
             const prefill::ShareRates* rr = tier_ ? tier_->share_rates_for(tl) : nullptr;
             basalt::log::info("basalt deepseek41", "PLANSHARE il=%d T=%d K=%d ram=%zu main_rows=%lld peer_rows=%lld take=%d link0=%.2f link1=%.2f rows0=%.0f rows1=%.0f active=%d",
                 il, T, K, ram.size(), (long long) main_rows, (long long) peer_rows, take,
@@ -440,7 +440,7 @@ void PrefillFfnImpl::plan_peer() {
         }
         const int take = peer_count(l, std::vector<int64_t>(ram.size(), each), main_rows, main_bytes, peer_rows,
                                     layer_tokens_[(size_t) l], /*use_lead=*/true);
-        if (l == 0) {
+        if (ffn_prof_ && l == 0) {   // BASALT_FFN_PROF, as for PLANSHARE
             const prefill::ShareRates* rr = tier_ ? tier_->share_rates_for(0) : nullptr;
             basalt::log::info("basalt deepseek41", "PEERPLAN l=0 T=%lld ram=%zu each=%lld main_rows=%lld peer_rows=%lld take=%d link0=%.2f link1=%.2f rows0=%.0f rows1=%.0f",
                 (long long) layer_tokens_[(size_t) l], ram.size(), (long long) each, (long long) main_rows, (long long) peer_rows, take,
