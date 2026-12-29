@@ -54,7 +54,7 @@ inline bool short_prefill_reusable(bool short_prompt, int cached_cap, int tokens
 inline bool attn_batch_cacheable(int max_tokens) { return max_tokens > 0 && max_tokens <= kShortChunk; }
 constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (MMQ dense)
 constexpr double kPreRouteCyclesMxfp8 = 1.5e6;      // main card SM-cycles a token takes before routing (MXFP8 dense, measured)
-constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from which a chunk stages its groups ahead: past a short chunk
+constexpr int64_t kAheadPairs = 2000000000;              // (token, slot) pairs from which a chunk stages its groups ahead: past a short chunk
 
 /// The first position that stops a read's rows short of the last layers. Each layer past `skip_layer` looks one window further
 /// back through its own window rows, and every row reaches the compressed rows of `skip_layer` anyway.
@@ -116,7 +116,7 @@ inline bool iq_prefill_allowed(int cards, bool is_exl3, bool per_expert) {
 struct EarlyExperts {
     static constexpr int kSlots = 2 * kStageExperts;
     // An early copy uses the layer's blob size. A per-expert layout can pack a smaller blob at the end of RAM.
-    static int limit(int rows, bool per_expert) { return per_expert ? 0 : std::clamp(rows / 32, 0, kSlots); }
+    static int limit(int rows, bool per_expert) { (void) rows; (void) per_expert; return 0; }
 
     struct Slot {
         int expert = -1;

@@ -426,6 +426,126 @@ bool PrefillFfnImpl::stage_next(int il, std::string& err) {
     return true;
 }
 
+bool PrefillFfnImpl::plan_routed(int il, int T, const int32_t* ids, const float* x, const float* w, void* stream,
+                                 std::string& err) {
+    core::OnDevice here(device_);
+    cudaStream_t st = (cudaStream_t) stream;
+    pending_.active = false;
+    pending_.share.reset();
+    pending_.first.active = false;
+    const int K = g_.n_used;
+    const ExpertLayer& el = m_.pack().experts[(size_t) il];
+    if (!tier_ && !tier_tried_ && ops_) {
+        tier_tried_ = true;
+        std::string terr;
+        tier_ = ops_->expert_tier(terr);
+        if (!tier_ && !terr.empty()) basalt::log::warn("basalt deepseek41", "prefill reads experts from the file (%s)", terr.c_str());
+    }
+    if (layer_is_exl3(el) || ahead_ || all_vram_iq(il, T)) return true;   // routed() runs these paths on its own
+    // The routed path consumes the same host IDs and reuses a map from two layers ago.
+    const bool staged = ids_staged_layer_ == il && ids_staged_tokens_ == T;
+    if (ids_staged_layer_ >= 0 && !stage_ok(cudaEventSynchronize(ids_ev_out_), err)) return false;
+    ids_staged_layer_ = -1;
+    if (!staged) {
+        if (!stage_ok(cudaStreamSynchronize(st), err)) return false;
+        if (!stage_ok(core::device_copy(h_ids_, ids, (size_t) T * K * sizeof(*ids), cudaMemcpyDeviceToHost), err))
+            return false;
+    }
+    const int buf = il & 1;
+    if (!stage_ok(cudaEventSynchronize(h_done_[buf]), err)) return false;
+    const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
+    if (L.bytes != el.blob_bytes) return true;   // routed() reports the mismatch
+    int32_t* const map_h = h_map_[buf];
+    std::vector<std::vector<int32_t>> by((size_t) g_.n_expert);   // pair = t * K + slot
+    for (int e = 0; e < T * K; ++e) {
+        if (h_ids_[e] < 0 || h_ids_[e] >= g_.n_expert) {
+            err = "deepseek41: router returned a bad expert id";
+            return false;
+        }
+        by[(size_t) h_ids_[e]].push_back(e);
+    }
+    std::vector<int> used;
+    for (int e = 0; e < g_.n_expert; ++e)
+        if (!by[(size_t) e].empty()) used.push_back(e);
+    auto sh = std::make_unique<Share>();
+    const cudaEvent_t input_ready = staged ? ids_ev_in_ : nullptr;
+    if (tier_ && !plan_share(il, T, x, w, by, used, *sh, map_h, stream, err, input_ready)) return false;
+    const int tl = il - tier_lo_;
+    if ((size_t) tl < recent_.size())
+        recent_[(size_t) tl].assign(used.begin(),
+                                    used.begin() + std::min<size_t>(used.size(), prefillp::EarlyExperts::kSlots));
+    // The main card's first launch: its gate/up and index copies go out on the copy stream now so they run beside
+    // shared(). routed() then starts with the products of that launch, without copying it again.
+    const bool zero_copy = iq_layer(el) || direct_weights(el, g_);   // must match routed()'s zero_copy
+    if (tier_ && zero_copy && il != early_layer_ && !used.empty()) {
+        int nb = 0;
+        int64_t rows = 0;
+        while ((size_t) nb < used.size() && nb < kStageExperts) {
+            const int64_t c = (int64_t) by[(size_t) used[(size_t) nb]].size();
+            if (nb > 0 && rows + c > max_rows_) break;
+            rows += c;
+            ++nb;
+        }
+        std::vector<core::ExpertTier::Source> srcs((size_t) nb);
+        bool ready = true;
+        for (int q = 0; q < nb; ++q) {
+            srcs[(size_t) q] = tier_->locate(tl, used[(size_t) q]);
+            if (!srcs[(size_t) q].dev && !srcs[(size_t) q].pinned) ready = false;
+        }
+        // A slot already staged by EarlyExperts is not ours to overwrite; the ordinary loop handles it.
+        if (ready) {
+            Stage& B = stage_[launch_ & 1];
+            if (!stage_ok(cudaEventSynchronize(B.copied), err) || !stage_ok(cudaStreamWaitEvent(copy_, B.done, 0), err))
+                return false;
+            const size_t stride = staged_stride(el);
+            for (int q = 0; q < nb; ++q) {
+                uint8_t* dst = B.blobs + stride * (size_t) q;
+                const core::ExpertTier::Source& src = srcs[(size_t) q];
+                if (src.dev && zero_copy) {
+                    B.h_w_gu[q] = src.dev;
+                    B.h_w_dn[q] = src.dev + L.down_off;
+                    continue;
+                } else if (src.dev) {
+                    if (!stage_ok(cudaMemcpyAsync(dst, src.dev, L.bytes, cudaMemcpyDeviceToDevice, copy_), err)) return false;
+                } else {
+                    if (!stage_ok(cudaMemcpyAsync(dst, src.pinned, L.down_off, cudaMemcpyHostToDevice, copy_), err)) return false;
+                }
+                B.h_w_gu[q] = dst;
+                B.h_w_dn[q] = dst + L.down_off;
+            }
+            if (zero_copy) {
+                const size_t bytes = (size_t) nb * sizeof(void*);
+                if (!stage_ok(cudaMemcpyAsync(B.w_gu, B.h_w_gu, bytes, cudaMemcpyHostToDevice, copy_), err) ||
+                    !stage_ok(cudaMemcpyAsync(B.w_dn, B.h_w_dn, bytes, cudaMemcpyHostToDevice, copy_), err)) return false;
+            }
+            int32_t* const tok_h = h_tok_[buf];
+            int32_t* const bnd_h = h_bnd_[buf];
+            int32_t tok_n = 0;
+            bnd_h[0] = 0;
+            for (int q = 0; q < nb; ++q) {
+                for (int32_t p : by[(size_t) used[(size_t) q]]) {
+                    map_h[(size_t) p] = (int32_t) tok_n;
+                    tok_h[tok_n++] = p / K;
+                }
+                bnd_h[q + 1] = tok_n;
+            }
+            if (!stage_ok(cudaMemcpyAsync(B.tok, tok_h, (size_t) tok_n * 4, cudaMemcpyHostToDevice, copy_), err) ||
+                !stage_ok(cudaMemcpyAsync(bnd_all_, bnd_h, (size_t) (nb + 1) * 4, cudaMemcpyHostToDevice, copy_), err) ||
+                !stage_ok(cudaEventRecord(B.copied, copy_), err)) return false;
+            pending_.first.active = true;
+        }
+    }
+    pending_.active = true;
+    pending_.il = il;
+    pending_.T = T;
+    pending_.buf = buf;
+    pending_.map_h = map_h;
+    pending_.by = std::move(by);
+    pending_.used = std::move(used);
+    pending_.share = std::move(sh);
+    return true;
+}
+
 bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
             std::string& err) {
     core::OnDevice here(device_);
@@ -440,13 +560,15 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         tier_ = ops_->expert_tier(terr);
         if (!tier_ && !terr.empty()) basalt::log::warn("basalt deepseek41", "prefill reads experts from the file (%s)", terr.c_str());
     }
-    if (!layer_is_exl3(el) && il == tier_lo_ && !ahead_primed_) {
+    // plan_routed() already did the host-ID copy, the map wait and the share for this layer.
+    const bool planned = pending_.active && pending_.il == il && pending_.T == T;
+    if (!layer_is_exl3(el) && !planned && il == tier_lo_ && !ahead_primed_) {
         if (!stage_ok(stop_prefetch(), err)) return false;
         ahead_ = false;
         if (!has_stq_ && tier_ && (int64_t) T * K >= prefillp::kAheadPairs && !chunk_all_vram_iq(T))
             ahead_ = start_ahead();
     }
-    if (!layer_is_exl3(el) && !ahead_ && all_vram_iq(il, T)) {
+    if (!layer_is_exl3(el) && !planned && !ahead_ && all_vram_iq(il, T)) {
         ahead_primed_ = false;
         const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
         if (L.bytes != el.blob_bytes) {
@@ -479,17 +601,21 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         return stage_next(il, err);
     }
     // All remaining paths consume the same host IDs and reuse a map from two layers ago.
-    const bool staged = ids_staged_layer_ == il && ids_staged_tokens_ == T;
-    if (ids_staged_layer_ >= 0 && !stage_ok(cudaEventSynchronize(ids_ev_out_), err)) return false;
-    ids_staged_layer_ = -1;
-    if (!staged) {
-        if (!stage_ok(cudaStreamSynchronize(st), err)) return false;
-        if (!stage_ok(core::device_copy(h_ids_, ids, (size_t) T * K * sizeof(*ids), cudaMemcpyDeviceToHost), err))
-            return false;
+    const bool staged = planned || (ids_staged_layer_ == il && ids_staged_tokens_ == T);
+    if (!planned) {
+        if (ids_staged_layer_ >= 0 && !stage_ok(cudaEventSynchronize(ids_ev_out_), err)) return false;
+        ids_staged_layer_ = -1;
+        if (!staged) {
+            if (!stage_ok(cudaStreamSynchronize(st), err)) return false;
+            if (!stage_ok(core::device_copy(h_ids_, ids, (size_t) T * K * sizeof(*ids), cudaMemcpyDeviceToHost), err))
+                return false;
+        }
     }
     const int buf = il & 1;
-    if (!stage_ok(cudaEventSynchronize(h_done_[buf]), err)) return false;
+    if (!planned && !stage_ok(cudaEventSynchronize(h_done_[buf]), err)) return false;
     if (layer_is_exl3(el)) {
+        pending_.active = false;
+        pending_.share.reset();
         ahead_primed_ = false;
         if (m_.cards() > 1 && (run_layers_ <= 0 || il == tier_lo_ + run_layers_ - 1) && !wait_cpu_rows(err))
             return false;
@@ -497,24 +623,45 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     }
     const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
     if (L.bytes != el.blob_bytes) {
+        pending_.active = false;
+        pending_.share.reset();
         err = "deepseek41: layer " + std::to_string(il) + " expert blob size does not match the layout";
         return false;
+    }
+    if (planned && ahead_) {   // the share was started, so the read-ahead path cannot run this layer
+        pending_.active = false;
+        pending_.share.reset();
     }
     ahead_primed_ = false;
     const cudaEvent_t input_ready = staged ? ids_ev_in_ : nullptr;
     if (ahead_) return routed_ahead(il, T, x, w, out, st, err, input_ready);
-    int32_t* const map_h = h_map_[buf];
-    std::vector<std::vector<int32_t>> by((size_t) g_.n_expert);   // pair = t * K + slot
-    for (int e = 0; e < T * K; ++e) {
-        if (h_ids_[e] < 0 || h_ids_[e] >= g_.n_expert) {
-            err = "deepseek41: router returned a bad expert id";
-            return false;
-        }
-        by[(size_t) h_ids_[e]].push_back(e);
-    }
+    int32_t* const map_h = planned ? pending_.map_h : h_map_[buf];
+    bool prefetched = false;
+    std::unique_ptr<Share> pshare;
+    std::vector<std::vector<int32_t>> by;
     std::vector<int> used;
-    for (int e = 0; e < g_.n_expert; ++e)
-        if (!by[(size_t) e].empty()) used.push_back(e);
+    if (planned) {
+        prefetched = pending_.first.active;
+        pending_.first.active = false;
+        by = std::move(pending_.by);
+        used = std::move(pending_.used);
+        pshare = std::move(pending_.share);
+        pending_.active = false;
+    } else {
+        by.assign((size_t) g_.n_expert, {});   // pair = t * K + slot
+        for (int e = 0; e < T * K; ++e) {
+            if (h_ids_[e] < 0 || h_ids_[e] >= g_.n_expert) {
+                err = "deepseek41: router returned a bad expert id";
+                return false;
+            }
+            by[(size_t) h_ids_[e]].push_back(e);
+        }
+        for (int e = 0; e < g_.n_expert; ++e)
+            if (!by[(size_t) e].empty()) used.push_back(e);
+        pshare = std::make_unique<Share>();
+        if (tier_ && !plan_share(il, T, x, w, by, used, *pshare, map_h, stream, err, input_ready)) return false;
+    }
+    Share& share = *pshare;
     const int tl = il - tier_lo_;
     // The reads of all the layer's file experts start now, in launch order: the drive works while the launches run.
     files_ = {};
@@ -527,8 +674,6 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         }
     } const drain{blob_reads_};
     if (!files_.experts.empty() && !start_files(tl, err)) return false;
-    Share share;
-    if (tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err, input_ready)) return false;
 
     const bool use_iq = iq_layer(el);
     const bool zero_copy = use_iq || direct_weights(el, g_);
@@ -539,6 +684,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
                                     used.begin() + std::min<size_t>(used.size(), prefillp::EarlyExperts::kSlots));
     const uint64_t first = launch_;
     const size_t stride = staged_stride(el);
+    bool pre0 = prefetched;
     if (!used.empty()) {
         if (use_iq) iq::quantize_act(x, T, g_.n_embd, xq_tok_, st);
         else mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
@@ -559,70 +705,88 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             ++nb;
         }
         const uint64_t group = launch_ - first;
+        const bool skip_copy = pre0 && group == 0;
+        pre0 = false;
         if (early && group == 0) early_.match(used, nb);
         Stage& B = stage_[launch_++ & 1];
-        // Reuse the pinned arrays once copied, and the same set of device slots once consumed.
-        if (!stage_ok(cudaEventSynchronize(B.copied), err) || !stage_ok(cudaStreamWaitEvent(copy_, B.done, 0), err))
-            return false;
-        const auto* slots = early ? early_.slots + (group & 1) * kStageExperts : nullptr;
-        auto destination = [&](int q) { return slots ? slots[q].dst : B.blobs + stride * (size_t) q; };
         struct DownCopy {
             uint8_t* dst;
             const uint8_t* src;
         } down[kStageExperts];
         int nd = 0;
-        std::vector<int> from_file;
-        for (int q = 0; q < nb; ++q) {
-            const int e = used[b0 + (size_t) q];
-            uint8_t* dst = destination(q);
-            core::ExpertTier::Source src;
-            if (tier_) src = tier_->locate(tl, e);
-            if (src.dev && zero_copy) {
-                B.h_w_gu[q] = src.dev;
-                B.h_w_dn[q] = src.dev + L.down_off;
-                continue;
-            } else if (src.dev) {
-                if (!stage_ok(cudaMemcpyAsync(dst, src.dev, L.bytes, cudaMemcpyDeviceToDevice, copy_), err)) return false;
-            } else if (src.pinned) {
-                if (!slots || !slots[q].ready(group, e, src.pinned)) {
-                    const size_t bytes = zero_copy ? L.down_off : L.bytes;
-                    if (!stage_ok(cudaMemcpyAsync(dst, src.pinned, bytes, cudaMemcpyHostToDevice, copy_), err)) return false;
-                    if (zero_copy) down[nd++] = {dst + L.down_off, src.pinned + L.down_off};
+        if (skip_copy) {
+            // plan_routed() already queued this launch's gate/up copies, pointer copies, rows and the copied event.
+            for (int q = 0; q < nb; ++q) {
+                const int e = used[b0 + (size_t) q];
+                const core::ExpertTier::Source src = tier_ ? tier_->locate(tl, e) : core::ExpertTier::Source{};
+                if (src.pinned && zero_copy) {
+                    uint8_t* dst = B.blobs + stride * (size_t) q;
+                    down[nd++] = {dst + L.down_off, src.pinned + L.down_off};
                 }
-            } else {
-                from_file.push_back(q);
             }
-            B.h_w_gu[q] = dst;
-            B.h_w_dn[q] = dst + L.down_off;
-        }
-        for (int q : from_file) {
-            const uint8_t* const src = take_file(tl, used[b0 + (size_t) q], err);
-            if (!src || !stage_ok(cudaMemcpyAsync(destination(q), src, L.bytes, cudaMemcpyHostToDevice, copy_), err)) return false;
-        }
-        if (zero_copy) {
-            const size_t bytes = (size_t) nb * sizeof(void*);
-            if (!stage_ok(cudaMemcpyAsync(B.w_gu, B.h_w_gu, bytes, cudaMemcpyHostToDevice, copy_), err) ||
-                (!use_iq && !stage_ok(cudaMemcpyAsync(B.w_dn, B.h_w_dn, bytes, cudaMemcpyHostToDevice, copy_), err)))
+        } else {
+            // Reuse the pinned arrays once copied, and the same set of device slots once consumed.
+            if (!stage_ok(cudaEventSynchronize(B.copied), err) || !stage_ok(cudaStreamWaitEvent(copy_, B.done, 0), err))
                 return false;
-        }
-        int32_t* const tok_h = h_tok_[buf] + pos;
-        int32_t* const bnd_h = h_bnd_[buf] + bnd_off;
-        int32_t tok_n = 0;
-        bnd_h[0] = 0;
-        for (int q = 0; q < nb; ++q) {
-            for (int32_t p : by[(size_t) used[b0 + (size_t) q]]) {
-                map_h[(size_t) p] = (int32_t) (pos + tok_n);
-                tok_h[tok_n++] = p / K;
+            const auto* slots = early ? early_.slots + (group & 1) * kStageExperts : nullptr;
+            auto destination = [&](int q) { return slots ? slots[q].dst : B.blobs + stride * (size_t) q; };
+            std::vector<int> from_file;
+            for (int q = 0; q < nb; ++q) {
+                const int e = used[b0 + (size_t) q];
+                uint8_t* dst = destination(q);
+                core::ExpertTier::Source src;
+                if (tier_) src = tier_->locate(tl, e);
+                if (src.dev && zero_copy) {
+                    B.h_w_gu[q] = src.dev;
+                    B.h_w_dn[q] = src.dev + L.down_off;
+                    continue;
+                } else if (src.dev) {
+                    if (!stage_ok(cudaMemcpyAsync(dst, src.dev, L.bytes, cudaMemcpyDeviceToDevice, copy_), err)) return false;
+                } else if (src.pinned) {
+                    if (!slots || !slots[q].ready(group, e, src.pinned)) {
+                        const size_t bytes = zero_copy ? L.down_off : L.bytes;
+                        if (!stage_ok(cudaMemcpyAsync(dst, src.pinned, bytes, cudaMemcpyHostToDevice, copy_), err)) return false;
+                        if (zero_copy) down[nd++] = {dst + L.down_off, src.pinned + L.down_off};
+                    }
+                } else {
+                    from_file.push_back(q);
+                }
+                B.h_w_gu[q] = dst;
+                B.h_w_dn[q] = dst + L.down_off;
             }
-            bnd_h[q + 1] = tok_n;
+            for (int q : from_file) {
+                const uint8_t* const src = take_file(tl, used[b0 + (size_t) q], err);
+                if (!src || !stage_ok(cudaMemcpyAsync(destination(q), src, L.bytes, cudaMemcpyHostToDevice, copy_), err)) return false;
+            }
+            if (zero_copy) {
+                const size_t bytes = (size_t) nb * sizeof(void*);
+                if (!stage_ok(cudaMemcpyAsync(B.w_gu, B.h_w_gu, bytes, cudaMemcpyHostToDevice, copy_), err) ||
+                    (!use_iq && !stage_ok(cudaMemcpyAsync(B.w_dn, B.h_w_dn, bytes, cudaMemcpyHostToDevice, copy_), err)))
+                    return false;
+            }
         }
         int32_t* const bnd_d = bnd_all_ + bnd_off;
         bnd_off += (size_t) (nb + 1);
-        // Queue the row indices before the down weights so gate/up starts as soon as gate/up weights land.
-        if (!stage_ok(cudaMemcpyAsync(B.tok, tok_h, (size_t) tok_n * 4, cudaMemcpyHostToDevice, copy_), err) ||
-            !stage_ok(cudaMemcpyAsync(bnd_d, bnd_h, (size_t) (nb + 1) * 4, cudaMemcpyHostToDevice, copy_), err) ||
-            !stage_ok(cudaEventRecord(B.copied, copy_), err) || !stage_ok(cudaStreamWaitEvent(st, B.copied, 0), err))
-            return false;
+        if (!skip_copy) {
+            int32_t* const tok_h = h_tok_[buf] + pos;
+            int32_t* const bnd_h = h_bnd_[buf] + bnd_off - (size_t) (nb + 1);
+            int32_t tok_n = 0;
+            bnd_h[0] = 0;
+            for (int q = 0; q < nb; ++q) {
+                for (int32_t p : by[(size_t) used[b0 + (size_t) q]]) {
+                    map_h[(size_t) p] = (int32_t) (pos + tok_n);
+                    tok_h[tok_n++] = p / K;
+                }
+                bnd_h[q + 1] = tok_n;
+            }
+            // Queue the row indices before the down weights so gate/up starts as soon as gate/up weights land.
+            if (!stage_ok(cudaMemcpyAsync(B.tok, tok_h, (size_t) tok_n * 4, cudaMemcpyHostToDevice, copy_), err) ||
+                !stage_ok(cudaMemcpyAsync(bnd_d, bnd_h, (size_t) (nb + 1) * 4, cudaMemcpyHostToDevice, copy_), err) ||
+                !stage_ok(cudaEventRecord(B.copied, copy_), err) || !stage_ok(cudaStreamWaitEvent(st, B.copied, 0), err))
+                return false;
+        } else {
+            if (!stage_ok(cudaStreamWaitEvent(st, B.copied, 0), err)) return false;
+        }
         if (!use_iq) mmq::gather_q8(xq_tok_, T, B.tok, xq1_, rows, g_.n_embd, st);
         for (int i = 0; i < nd; ++i)
             if (!stage_ok(cudaMemcpyAsync(down[i].dst, down[i].src, L.bytes - L.down_off, cudaMemcpyHostToDevice, copy_),

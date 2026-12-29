@@ -123,6 +123,8 @@ public:
     bool prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err) override;
     bool routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                 std::string& err) override;
+    bool plan_routed(int il, int T, const int32_t* ids, const float* x, const float* w, void* stream,
+                     std::string& err) override;
     bool shared(int il, int T, const float* x, float* out, void* stream, std::string& err) override;
     void set_split_share(prefill::PeerShare* share, const prefill::ShareRates& rates) override;
     void set_split_stq(StqPeerPrefill* peer, const prefill::ShareRates& rates) override;
@@ -157,6 +159,20 @@ private:
             }
         }
     };
+
+    // Routing and share planned before shared() (plan_routed), consumed by the same layer's routed().
+    struct Pending {
+        bool active = false;
+        int il = -1, T = 0, buf = 0;
+        std::vector<std::vector<int32_t>> by;
+        std::vector<int> used;
+        std::unique_ptr<Share> share;
+        int32_t* map_h = nullptr;
+        struct FirstStage {
+            bool active = false;   // the main card's first launch was copied into stage_[launch_ & 1] by plan_routed
+        } first;
+    };
+    Pending pending_;
 
     // Orders the main stream behind the peer card's row copies when routed_stq leaves through an early return: the
     // weighted sum must not read rows the second card has not delivered yet. Analogous to Share::~Share().
