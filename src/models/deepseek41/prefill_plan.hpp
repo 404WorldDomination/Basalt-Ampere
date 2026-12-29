@@ -118,9 +118,8 @@ struct EarlyExperts {
     static constexpr int kSlots = 2 * kStageExperts;
     // An early copy uses the layer's blob size. A per-expert layout can pack a smaller blob at the end of RAM.
     // BASALT_R1_SPEC=1 turns the speculative staging on: every slot a `recent_` entry can fill is issued during
-    // the previous layer's attention, where the H2D link idles. The R0 probe measured that set at h~0.56 of a
-    // layer's RAM bytes with a ~660 MB/layer spec budget; padding the rest with low ids (the old plan) wasted
-    // 2x the link, so `pad` stays off and only `recent_` entries are staged.
+    // the previous layer's attention, where the H2D link idles. Padding the rest with low ids spends the link on
+    // bytes the attention did not ask for, so `pad` stays off and only `recent_` entries are staged.
     static int limit(int rows, bool per_expert) {
         (void) rows; (void) per_expert;
         static const int n = [] {
