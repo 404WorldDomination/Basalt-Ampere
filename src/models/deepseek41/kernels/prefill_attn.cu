@@ -69,7 +69,7 @@ constexpr int kKeysPerLane = kMmaCells / 32;             // keys per lane in the
 constexpr int kRowSub = kMmaCells / 32;                  // passes of 32 key rows that fill one tile
 
 constexpr size_t kSmemBytes = (size_t) (kBlockHeads * kLd + kMmaCells * kLd + kBlockHeads * kPLd) * 2 +
-                              (kDimGroups * (size_t) kBlockHeads * kMmaCells + 2 * kBlockHeads) * sizeof(float) +
+                              (kDimGroups * (size_t) kBlockHeads * (kMmaCells + 4) + 2 * kBlockHeads) * sizeof(float) +   // sp rows padded by 4
                               kMmaCells * sizeof(int);
 
 static_assert(kWarps % (2 * kDimGroups) == 0, "QK^T warp layout must cover all warps");
@@ -102,8 +102,9 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
     uint16_t* qh = reinterpret_cast<uint16_t*>(smraw);
     uint16_t* ks = qh + M * kLd;
     uint16_t* ph = ks + kMmaCells * kLd;
-    float* sp = reinterpret_cast<float*>(ph + M * kPLd);   // [kDimGroups][M][kMmaCells]
-    float* alpha_s = sp + kDimGroups * M * kMmaCells;   // sp is [kDimGroups][M][kMmaCells]
+    float* sp = reinterpret_cast<float*>(ph + M * kPLd);   // [kDimGroups][M][kSPLd], padded 4 so a warp's row writes miss the 8-way bank aliasing of stride 64
+    constexpr int kSPLd = kMmaCells + 4;
+    float* alpha_s = sp + kDimGroups * M * kSPLd;   // sp is [kDimGroups][M][kSPLd]
     float* l_s = alpha_s + M;
     int* row_ok = reinterpret_cast<int*>(l_s + M);
 
@@ -183,10 +184,10 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
 #pragma unroll
             for (int g = 0; g < kKeyTiles; ++g) {
                 const int col = col0 + g * 8;
-                sp[(kh * M + row) * kMmaCells + col] = cf[g][0];
-                sp[(kh * M + row) * kMmaCells + col + 1] = cf[g][1];
-                sp[(kh * M + row + 8) * kMmaCells + col] = cf[g][2];
-                sp[(kh * M + row + 8) * kMmaCells + col + 1] = cf[g][3];
+                sp[(kh * M + row) * kSPLd + col] = cf[g][0];
+                sp[(kh * M + row) * kSPLd + col + 1] = cf[g][1];
+                sp[(kh * M + row + 8) * kSPLd + col] = cf[g][2];
+                sp[(kh * M + row + 8) * kSPLd + col + 1] = cf[g][3];
             }
         }
         __syncthreads();
@@ -202,7 +203,7 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
                 const int key = q * 32 + lane;
                 float v = 0.f;
 #pragma unroll
-                for (int g = 0; g < kDimGroups; ++g) v += sp[(g * M + h) * kMmaCells + key];
+                for (int g = 0; g < kDimGroups; ++g) v += sp[(g * M + h) * kSPLd + key];
                 sc[q] = row_ok[key] ? v : -INFINITY;
                 mx = fmaxf(mx, sc[q]);
             }
