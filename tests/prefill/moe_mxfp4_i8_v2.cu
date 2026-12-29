@@ -64,10 +64,10 @@ static int replay(const char* fname) {
                     for (int j = 0; j < 128; ++j) blk[16 + j] = 1;
                 }
         }
-        if (strchr(side, 'w')) {   // synthetic weights: codes 0x11, SB=128
+        if (strchr(side, 'w')) {   // synthetic weights: codes 0x11, SB=128 for every 17-byte block of the row
             for (size_t i = 0; i < w.size(); ++i) {
                 const int m = (int) (i % (KB * 17));
-                w[i] = m == 0 ? (uint8_t) 128 : (uint8_t) 0x11;
+                w[i] = m % 17 == 0 ? (uint8_t) 128 : (uint8_t) 0x11;   // byte 17b is the block's E8M0 scale
             }
         }
         printf("  REPLAY_SYN=%s applied\n", side);
