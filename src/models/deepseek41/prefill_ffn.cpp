@@ -483,7 +483,8 @@ bool PrefillFfnImpl::plan_routed(int il, int T, const int32_t* ids, const float*
     std::vector<int> used;
     for (int e = 0; e < g_.n_expert; ++e)
         if (!by[(size_t) e].empty()) used.push_back(e);
-    if (il == tier_lo_) basalt::log::info("basalt deepseek41", "ROUTED il=%d T=%d K=%d ahead=%d tier=%d", il, T, K, 0, tier_ != nullptr);
+    if (ffn_prof_ && il == tier_lo_)   // BASALT_FFN_PROF, as for PLANSHARE and PEERPLAN
+        basalt::log::info("basalt deepseek41", "ROUTED il=%d T=%d K=%d ahead=%d tier=%d", il, T, K, 0, tier_ != nullptr);
     auto sh = std::make_unique<Share>();
     const cudaEvent_t input_ready = staged ? ids_ev_in_ : nullptr;
     if (tier_ && !plan_share(il, T, x, w, by, used, *sh, map_h, stream, err, input_ready)) return false;
@@ -674,7 +675,8 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         }
         for (int e = 0; e < g_.n_expert; ++e)
             if (!by[(size_t) e].empty()) used.push_back(e);
-        if (il == tier_lo_) basalt::log::info("basalt deepseek41", "ROUTED il=%d T=%d K=%d ahead=%d tier=%d", il, T, K, (int) ahead_, tier_ != nullptr);
+        if (ffn_prof_ && il == tier_lo_)   // BASALT_FFN_PROF, as for PLANSHARE and PEERPLAN
+            basalt::log::info("basalt deepseek41", "ROUTED il=%d T=%d K=%d ahead=%d tier=%d", il, T, K, (int) ahead_, tier_ != nullptr);
         pshare = std::make_unique<Share>();
         if (tier_ && !plan_share(il, T, x, w, by, used, *pshare, map_h, stream, err, input_ready)) return false;
     }
