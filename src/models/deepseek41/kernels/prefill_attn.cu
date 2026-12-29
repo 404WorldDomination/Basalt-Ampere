@@ -36,8 +36,10 @@
 namespace basalt::models::deepseek41 {
 namespace {
 
-using mqa_tc::e4m3x2_to_h2;
-using mqa_tc::fp4x8_to_h8;
+using mqa_tc::e2m1x8_to_h8;
+using mqa_tc::e4m3x16_to_h16;
+using mqa_tc::e4m3x16_to_h16_b;
+using mqa_tc::e4m3x2_scale;
 using mqa_tc::ldsm4;
 using mqa_tc::ldsm4t;
 using mqa_tc::mma16816_hacc;
@@ -284,19 +286,12 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
                     const uint8_t* row = win_base + (size_t) r * kWinRowBytes;
                     const uint4 u0 = reinterpret_cast<const uint4*>(row)[l16 * 2];
                     const uint4 u1 = reinterpret_cast<const uint4*>(row)[l16 * 2 + 1];
-                    const __half2 hs = __float2half2_rn(rows::ue8m0_value(row[kLatent + l16]));
-                    *reinterpret_cast<uint4*>(dst) = make_uint4(
-                        e4m3x2_to_h2(u0.x & 0xffffu, hs), e4m3x2_to_h2(u0.x >> 16, hs),
-                        e4m3x2_to_h2(u0.y & 0xffffu, hs), e4m3x2_to_h2(u0.y >> 16, hs));
-                    *reinterpret_cast<uint4*>(dst + 8) = make_uint4(
-                        e4m3x2_to_h2(u0.z & 0xffffu, hs), e4m3x2_to_h2(u0.z >> 16, hs),
-                        e4m3x2_to_h2(u0.w & 0xffffu, hs), e4m3x2_to_h2(u0.w >> 16, hs));
-                    *reinterpret_cast<uint4*>(dst + 16) = make_uint4(
-                        e4m3x2_to_h2(u1.x & 0xffffu, hs), e4m3x2_to_h2(u1.x >> 16, hs),
-                        e4m3x2_to_h2(u1.y & 0xffffu, hs), e4m3x2_to_h2(u1.y >> 16, hs));
-                    *reinterpret_cast<uint4*>(dst + 24) = make_uint4(
-                        e4m3x2_to_h2(u1.z & 0xffffu, hs), e4m3x2_to_h2(u1.z >> 16, hs),
-                        e4m3x2_to_h2(u1.w & 0xffffu, hs), e4m3x2_to_h2(u1.w >> 16, hs));
+                    // PRMT/shift decode, 24 instructions per 8 codes: the 2^8 rides in the scale (2^(sb-119)).
+                    const __half2 hs = __float2half2_rn(rows::ue8m0_value(row[kLatent + l16]) * 256.0f);
+                    *reinterpret_cast<uint4*>(dst) = e4m3x16_to_h16(u0, hs);
+                    *reinterpret_cast<uint4*>(dst + 8) = e4m3x16_to_h16_b(u0, hs);
+                    *reinterpret_cast<uint4*>(dst + 16) = e4m3x16_to_h16(u1, hs);
+                    *reinterpret_cast<uint4*>(dst + 24) = e4m3x16_to_h16_b(u1, hs);
                 } else {
                     const uint4 z = make_uint4(0, 0, 0, 0);
                     *reinterpret_cast<uint4*>(dst) = z;
@@ -347,13 +342,14 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
                 if (r[sub] >= 0) {
                     const uint8_t* row = comp_base + (size_t) r[sub] * kCompRowBytes;
                     const uint4 q = reinterpret_cast<const uint4*>(row)[l16];
-                    const uint16_t sc16 = reinterpret_cast<const uint16_t*>(row + kLatent / 2)[l16];
-                    const __half2 hs0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (sc16 & 0xffu), __NV_E4M3)));
-                    const __half2 hs1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (sc16 >> 8), __NV_E4M3)));
-                    *reinterpret_cast<uint4*>(dst) = fp4x8_to_h8(q.x, hs0);
-                    *reinterpret_cast<uint4*>(dst + 8) = fp4x8_to_h8(q.y, hs0);
-                    *reinterpret_cast<uint4*>(dst + 16) = fp4x8_to_h8(q.z, hs1);
-                    *reinterpret_cast<uint4*>(dst + 24) = fp4x8_to_h8(q.w, hs1);
+                    const uint32_t sc16 = reinterpret_cast<const uint16_t*>(row + kLatent / 2)[l16];
+                    // PRMT-table decode, 20 instructions per 8 codes; the two E4M3 scale bytes decode once.
+                    const __half2 sh = e4m3x2_scale(sc16);
+                    const __half2 hs0 = __half2half2(__low2half(sh)), hs1 = __half2half2(__high2half(sh));
+                    *reinterpret_cast<uint4*>(dst) = e2m1x8_to_h8(q.x, hs0);
+                    *reinterpret_cast<uint4*>(dst + 8) = e2m1x8_to_h8(q.y, hs0);
+                    *reinterpret_cast<uint4*>(dst + 16) = e2m1x8_to_h8(q.z, hs1);
+                    *reinterpret_cast<uint4*>(dst + 24) = e2m1x8_to_h8(q.w, hs1);
                 } else {
                     const uint4 z = make_uint4(0, 0, 0, 0);
                     *reinterpret_cast<uint4*>(dst) = z;
