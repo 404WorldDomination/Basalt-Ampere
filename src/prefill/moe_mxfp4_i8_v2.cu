@@ -15,6 +15,7 @@
 #include <atomic>
 
 #include <algorithm>
+#include <stdexcept>
 
 namespace basalt::prefill::mmq {
 namespace {
@@ -269,23 +270,46 @@ __global__ void __launch_bounds__(kThreads, 1) experts_v2_kernel(const Args p) {
 
 }  // namespace
 
+// kShared is 138,240 bytes: past the 101,376-byte per-block limit of sm_86 and sm_89. A card that cannot opt into it
+// keeps the products on the mxfp4_run/MMQ path. Cached per device: a card that refuses the allocation refuses it
+// every time, and the eligibility check runs on every layer.
+static bool v2_smem_ok() {
+    static std::atomic<int> cache[16];   // 0: unknown, 1: fits, -1: refused
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+    if (dev < 16) {
+        const int s = cache[dev].load(std::memory_order_acquire);
+        if (s != 0) return s > 0;
+    }
+    int smem_max = 0;
+    const bool ok = cudaDeviceGetAttribute(&smem_max, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
+                    smem_max >= kShared;
+    if (dev < 16) cache[dev].store(ok ? 1 : -1, std::memory_order_release);
+    return ok;
+}
+
 bool mxfp4_v2_fits(const Product& p) {
-    return p.w_rows % kRows == 0 && p.w_cols % kCols == 0 && p.w_cols % 256 == 0 && p.bounds != nullptr;
+    return p.w_rows % kRows == 0 && p.w_cols % kCols == 0 && p.w_cols % 256 == 0 && p.bounds != nullptr && v2_smem_ok();
 }
 
 // the 138 KB dynamic smem must be opted into on every device the product may run on (peer mode: one engine, two GPUs)
-static void ensure_cfg() {
-    static std::atomic<int> done[16];
+static bool ensure_cfg() {
+    static std::atomic<int> done[16];   // 0: not yet, 1: the opt-in succeeded
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev >= 0 && dev < 16 && done[dev].load(std::memory_order_acquire) != 1) {
-        cudaFuncSetAttribute(experts_v2_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kShared);
+        if (cudaFuncSetAttribute(experts_v2_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kShared) != cudaSuccess) {
+            (void) cudaGetLastError();   // a refused opt-in must not be blamed on the next CUDA call
+            return false;
+        }
         done[dev].store(1, std::memory_order_release);
     }
+    return true;
 }
 
 void mxfp4_v2_run(const Product& p, void* stream) {
-    ensure_cfg();
+    if (!ensure_cfg())
+        throw std::runtime_error("mxfp4 int8 v2: the device cannot opt into the kernel's shared memory");
     Args a;
     a.ptrs = reinterpret_cast<const uint8_t* const*>(p.w_ptrs);
     a.base = reinterpret_cast<const uint8_t*>(p.w);
@@ -304,7 +328,8 @@ void mxfp4_v2_run(const Product& p, void* stream) {
 }
 
 void mxfp4_v2_dbg(const Product& p, void* stream, uint8_t* dbg) {
-    ensure_cfg();
+    if (!ensure_cfg())
+        throw std::runtime_error("mxfp4 int8 v2: the device cannot opt into the kernel's shared memory");
     Args a;
     a.ptrs = reinterpret_cast<const uint8_t* const*>(p.w_ptrs);
     a.base = reinterpret_cast<const uint8_t*>(p.w);
