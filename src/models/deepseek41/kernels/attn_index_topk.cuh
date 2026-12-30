@@ -360,12 +360,11 @@ __global__ void __launch_bounds__(kTopkThreads) topk_kernel(const float* __restr
 // ---- 12-bit histogram top-k (BASALT_TOPK12 gate) ---------------------------------------------------------
 // Same contract as topk_block, bit-for-bit (same kept set, same tie-break, same -1 padding, same *out_n), but the
 // coarse histogram is 12-bit (4096 bins, 16 KB smem) and the key is a branch-free 2-op order_key. The 11-bit bins
-// are logarithmic (1/4 octave): at long context the boundary bin sat on the dense part of the score tail and held
-// thousands of rows (3664 measured at 200k rows), so the rare 3-pass refinement (three more full-row scans) ran on
-// most tokens and dominated the kernel. A 1/8-octave bin keeps the boundary bin under kTopkMax on smooth scores;
-// the refinement stays as a bit-exact fallback (now over the remaining 20 bits: 7+7+6) for degenerate data.
-// Standalone microbench vs topk_kernel, bit-exact on 5 production shapes x 5 tie modes: 0.12x at 200k rows,
-// 0.44x at 64k, 0.62x at 16k, 0.70x at 8k, 0.95x at 1k; 30 regs, 0 spills, 41 KB smem, same 2 blocks/SM.
+// are logarithmic (1/4 octave): at long context the boundary bin can sit on the dense part of the score tail and
+// hold thousands of rows, so the rare 3-pass refinement (three more full-row scans) then runs on most tokens and
+// dominates the kernel. A 1/8-octave bin keeps the boundary bin under kTopkMax on smooth scores; the refinement
+// stays as a bit-exact fallback (now over the remaining 20 bits: 7+7+6) for degenerate data. attn_index_parity
+// checks it against topk_kernel and a CPU reference.
 
 __device__ __forceinline__ uint32_t order_key_fast(float f) {
     const uint32_t u = __float_as_uint(f);
@@ -398,8 +397,8 @@ __device__ void topk_block_impl12(const float* __restrict__ s, int n, int K, int
     const int tail_start = head + (n4 << 2);
     const float4* __restrict__ s4 = reinterpret_cast<const float4*>(s + head);
 
-    // Pass 1: coalesced float4 scan -> count valid rows + 12-bit histogram (direct atomics; the 11-bit pass's
-    // __match_any batching lost more in shuffles than it saved in atomics on A100).
+    // Pass 1: coalesced float4 scan -> count valid rows + 12-bit histogram (direct atomics: the 11-bit pass's
+    // __match_any batching spends more on shuffles than it saves in atomics).
     int local_valid = 0;
     if (tid < head) {
         const float v = s[tid];

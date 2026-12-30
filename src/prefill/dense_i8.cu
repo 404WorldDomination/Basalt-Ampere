@@ -6,9 +6,8 @@
 // multiple of 16 (K % 256 == 0), which lets the mma fragments read the slot directly: after two scales (odd k32
 // blocks) the codes are word aligned, after one (even blocks) a single PRMT per fragment word skips the scale.
 // The B operand is the block_q8_1_mmq activation buffer read in place. Each k32 step scales its int32 sum by
-// d_x * d_y and accumulates in K order - MMQ's per-block arithmetic, its own fp32 tree (bit for bit on the real
-// layer weights, microbench /tmp/t5b2). The epilog chain is the kernel's floor (~110 TF/s); it is what keeps the
-// products bit exact and is shared with the planes experiments.
+// d_x * d_y and accumulates in K order - MMQ's per-block arithmetic and fp32 tree, so the products are bit for
+// bit MMQ's; the epilog chain is what keeps that order.
 #include "basalt/prefill/dense_i8.hpp"
 
 #include <cuda_fp16.h>
