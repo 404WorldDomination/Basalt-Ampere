@@ -144,6 +144,7 @@ const char* PromptPath::routed_unfit() const {
     if (core::current_device_unified_memory()) return "the card shares the host's memory";
     if (!tier || !tier->pool()) return "no CPU pool";
     if (!tier->peers().empty()) return "a second card holds experts";
+    if (iq_layers_ > 0) return "the pack's experts are GGUF ones";   // experts_routed's products read MXFP4
     if (tier->visit_reads()) return "decode windows read experts from the file";   // they move the RAM copies
     if (m_.flags().reproducible || m_.flags().diag_tier_frozen) return "the text has to repeat";
     if (m_.vram_loan()) return "the prompt's buffers are lent out";   // the staging is one layer's then, a routed read copies into two
