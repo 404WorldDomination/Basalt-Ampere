@@ -268,12 +268,12 @@ void top_rows(const float* scores, int n, int K, int32_t* out, int out_ld, int32
 
 size_t top_rows_workspace_bytes(int max_rows) { return sel_bytes(max_rows); }
 
-// top_rows's one-block selection on the 12-bit histogram kernel (the BASALT_TOPK12 selection): the parity test's
-// hook to run both kernels over identical scores.
-void top_rows12(const float* scores, int n, int K, int32_t* out, int out_ld, int32_t* out_n, const int32_t* pos, int ratio,
-                int block_size, void* stream) {
+// top_rows's selection on the 12-bit histogram kernel, launched as the prompt path launches it (one block per
+// token, the call's positions): the parity test's hook to run both kernels over identical scores.
+void top_rows12(const float* scores, int n, int K, int32_t* out, int out_ld, int32_t* out_n, const int32_t* pos,
+                int n_tokens, int ratio, void* stream) {
     cudaStream_t s = as_stream(stream);
-    topk_kernel12<<<1, kTopkThreads, 0, s>>>(scores, n, K, out, out_ld, out_n, pos, ratio, block_size);
+    topk_kernel12<<<n_tokens, kTopkThreads, 0, s>>>(scores, n, K, out, out_ld, out_n, pos, ratio, 0);
 }
 
 void indexer_weights(const IndexerArgs& a, const float* x, int n_tokens, void* workspace, void* stream) {

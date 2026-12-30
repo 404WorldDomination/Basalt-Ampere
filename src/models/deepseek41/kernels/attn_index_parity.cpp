@@ -598,7 +598,7 @@ void test_topk12(Verdict& v) {
         Dev<float> ds(s);
         Dev<int32_t> a(ld), b(ld), na(1), nb(1);
         top_rows(ds.p, c.n, c.K, a.p, ld, na.p, nullptr, 1, 0, nullptr, nullptr);
-        top_rows12(ds.p, c.n, c.K, b.p, ld, nb.p, nullptr, 1, 0, nullptr);
+        top_rows12(ds.p, c.n, c.K, b.p, ld, nb.p, nullptr, 1, 1, nullptr);
         check(cudaDeviceSynchronize(), "topk12");
         const auto ga = a.down(), gb = b.down(), gna = na.down(), gnb = nb.down();
         // the CPU reference of the kernels' contract: valid rows (s > -inf) sorted by score descending, ties in the
@@ -616,6 +616,54 @@ void test_topk12(Verdict& v) {
                     bits ? "bit for bit" : "DIFFER", ref_ok ? "exact" : "DIFFER", want);
         v.expect(bits, "topk_kernel12 equals topk_kernel bit for bit");
         v.expect(ref_ok, "topk_kernel12 equals the CPU reference exactly");
+    }
+}
+
+// The prompt path's shape: T tokens, one block each, token t taking the top K of its own row (stride n) over the
+// rows the call's last position sees - rows past a token's position are -inf, as the score kernel leaves them,
+// and every block reads the call's common width. The same tokens one by one through the one-block topk_kernel and
+// the CPU reference must give the same lists: this is where the score-row stride, the output stride, the per-token
+// counts and the positions ride the multi-block launch.
+void test_topk12_widths(Verdict& v) {
+    std::mt19937 rng(97);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    const int n = 8192, K = kTopK, ld = 2048;
+    const std::vector<int32_t> pos = {0, 7, 511, 512, 4095, 8191, 8191, 20000};   // ascending, as a call's are
+    const int T = (int) pos.size();
+    std::vector<float> s((size_t) T * n, -INFINITY);
+    for (int t = 0; t < T; ++t) {
+        const int nv = std::min(n, (int) pos[t] + 1);   // ratio 1: the token's visible rows are finite
+        for (int j = 0; j < nv; ++j) {
+            float x = nd(rng);
+            if (j % 32 == 0) x = std::floor(x * 4.f) / 4.f;   // ties across the cut
+            s[(size_t) t * n + j] = x;
+        }
+    }
+    Dev<float> ds(s);
+    Dev<int32_t> dpos(pos);
+    Dev<int32_t> a((size_t) T * ld), na(T), b((size_t) T * ld), nb(T);
+    top_rows12(ds.p, n, K, a.p, ld, na.p, dpos.p, T, 1, nullptr);
+    for (int t = 0; t < T; ++t)   // one by one, as solo prompt calls
+        top_rows(ds.p + (size_t) t * n, n, K, b.p + (size_t) t * ld, ld, nb.p + t, dpos.p + t, 1, 0, nullptr, nullptr);
+    check(cudaDeviceSynchronize(), "topk12 widths");
+    const auto ga = a.down(), gb = b.down(), gna = na.down(), gnb = nb.down();
+    for (int t = 0; t < T; ++t) {
+        const int nv = std::min(n, (int) pos[t] + 1);
+        const float* row = &s[(size_t) t * n];
+        std::vector<int> idx;
+        for (int j = 0; j < nv; ++j) idx.push_back(j);
+        std::stable_sort(idx.begin(), idx.end(), [&](int x, int y) { return row[x] > row[y]; });
+        const int want = std::min(K, nv);
+        std::vector<int32_t> ref(ld, -1);
+        for (int i = 0; i < want; ++i) ref[(size_t) i] = idx[(size_t) i];
+        std::sort(ref.begin(), ref.begin() + want);
+        const auto at = ga.begin() + (size_t) t * ld;
+        const bool bits = gna[t] == gnb[t] && std::equal(at, ga.begin() + (size_t) (t + 1) * ld, gb.begin() + (size_t) t * ld);
+        const bool ref_ok = gna[t] == want && std::equal(ref.begin(), ref.end(), at);
+        std::printf("topk12 width t=%d pos=%-6d (%5d rows): kernels %s, CPU reference %s (%d ids)\n", t, (int) pos[t],
+                    nv, bits ? "bit for bit" : "DIFFER", ref_ok ? "exact" : "DIFFER", (int) gna[t]);
+        v.expect(bits, "topk_kernel12 multi-token equals the one-block kernel per token");
+        v.expect(ref_ok, "topk_kernel12 multi-token equals the CPU reference per token");
     }
 }
 
@@ -783,6 +831,7 @@ int main(int argc, char** argv) {
     g_fmt = CacheFormat::Fp8;
     test_top_rows(v);
     test_topk12(v);
+    test_topk12_widths(v);
     bench();
     bench_top_rows();
     (void) argc; (void) argv;
