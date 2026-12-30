@@ -263,13 +263,19 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
     }
     std::vector<uint64_t> bkey;
     if (graphs) {
-        bkey.reserve(3 + 2 * (size_t) v.n);
+        // The capture bakes whether any segment runs an adapter: with no adapter the head emits no adapter work,
+        // so a graph captured on base rows must not replay once a session has taken one. The solo key does the
+        // same at session_step.cpp (run_head's adapter_ bit).
+        uint64_t any_ad = 0;
+        bkey.reserve(4 + 2 * (size_t) v.n);
         bkey.push_back((uint64_t) v.n);
         bkey.push_back((uint64_t) R);
         for (int i = 0; i < v.n; ++i) {
             bkey.push_back((uint64_t) (uintptr_t) v.ss[i]);
             bkey.push_back((uint64_t) v.w.segs[(size_t) i].rows);
+            any_ad |= (uint64_t) (seg(i)->adapter_ >= 0);
         }
+        bkey.push_back(any_ad);
     }
     for (int il = il_lo; il < il_hi; ++il) {
         const bool expand = il > 0 && !(split_ && il == xcut_);   // the previous layer's expansion into x_, on its own card
