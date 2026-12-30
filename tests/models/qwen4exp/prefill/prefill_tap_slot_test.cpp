@@ -48,6 +48,14 @@ int main() {
     CHECK(hc_read_step(640, 640, false, true, 320, 512) == 640);
     CHECK(hc_read_step(1024, 640, false, true, 256, 64) == 1024);
     CHECK(hc_read_step(rows, slice, false, false) == slice);
+    using basalt::prefill::detail::hc_slice_for_l2;
+    // Small L2 cannot fit weights plus a 256-token slice: avoid redundant slicing and run the full chunk.
+    CHECK(hc_slice_for_l2(6LL << 20, 8192, 4096, 256, false) == 8192);
+    CHECK(hc_slice_for_l2(8LL << 20, 8192, 4096, 256, true) == 8192);
+    // Larger L2 keeps 128-token aligned slicing clamped to [256, 3072]; unknown L2 (0) keeps the 640 fallback.
+    CHECK(hc_slice_for_l2(0, 8192, 4096, 256, false) == 640);
+    CHECK(hc_slice_for_l2(24LL << 20, 8192, 4096, 256, false) == 1408);
+    CHECK(hc_slice_for_l2(72LL << 20, 8192, 4096, 256, false) == 3072);
     if (bad) return 1;
     std::printf("prefill_tap_slot_test: ok\n");
     return 0;

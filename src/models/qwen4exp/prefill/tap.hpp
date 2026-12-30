@@ -32,4 +32,22 @@ inline int64_t hc_read_step(int64_t rows, int64_t slice, bool bf16, bool deferre
     return slice;
 }
 
+/// Token slice for hc_read -> hc_down -> gr_up_mix so intermediates and hc weights stay resident in L2.
+/// If the remaining L2 budget cannot hold even the minimum 256-token slice, slicing still spills to DRAM while
+/// adding launch overhead, so run the whole chunk at once.
+inline int64_t hc_slice_for_l2(int64_t l2, int64_t rows, int64_t D, int64_t LR, bool bf) {
+    const int64_t bytes_per_tok = D * (bf ? 4 : 3) + LR * (bf ? 6 : 5);
+    const int64_t weight_bytes = 2 * D * LR * (bf ? 2 : 1);
+    int64_t target = 640;
+    if (l2 > 0) {
+        const int64_t avail = l2 * 17 / 20 - weight_bytes;
+        if (avail < 256 * bytes_per_tok) return rows;
+        target = avail / bytes_per_tok;
+    }
+    target = (target / 128) * 128;   // align to gr_up_mix's 128-token tile
+    if (target < 256) target = 256;
+    if (target > 3072) target = 3072;
+    return target;
+}
+
 }  // namespace basalt::prefill::detail
