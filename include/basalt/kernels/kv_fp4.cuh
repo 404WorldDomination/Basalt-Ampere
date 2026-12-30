@@ -82,7 +82,12 @@ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_byte
         : "r"(codes), "r"(sc2));
     return out;
 #else
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+    // e4m3x2_f16x2 gives the two NaN codes a finite value here: a NaN scale stays a NaN in every value of its group
+    const float s = (scale_byte & 0x7Fu) == 0x7Fu ? __uint_as_float(0x7FC00000u) : __half2float(__ushort_as_half(sh));
+#else
     const float s = __half2float(__ushort_as_half(sh));
+#endif
     auto val = [](uint32_t code) {
         return __half2float(__ushort_as_half((unsigned short) (((code & 8u) << 12) | ((code & 7u) << 9)))) * 16384.0f;
     };
