@@ -731,8 +731,9 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
         reads.planned_ram_bytes += kv_host;
     }
     // The int8 prompt kernel reads column-major W_down through mmq::Product::colmajor_w4.
-    // Peer and tensor-parallel paths retain row-major W_down.
-    s.sparse_down = core::kCudaCC >= 89 || (core::kCudaCC == 86 && req.gpus.cards.size() == 1);
+    // Peer mode reads it too: the main homes, the RAM experts and the second card's homes are all permuted once at
+    // attach (ExpertTier::init_sparse_down). The tensor-parallel path (plan_tp2 above) keeps row-major.
+    s.sparse_down = core::kCudaCC >= 89 || core::kCudaCC == 86;
     // The final layer is the drafter. Its weights keep the pack layout.
     if (all_mxfp4(pack_.experts, g.n_moe) && slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 &&
         layers == g.n_moe + 1 && g.n_expert == 512 && g.n_used == 10 && (req.expert_cache <= 0 || req.diag_tier_frozen))

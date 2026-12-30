@@ -145,6 +145,9 @@ struct TierExperts::Impl {
         const auto& ps = tier->peers();
         bool peer_on = false;
         std::fill(peer_ran.begin(), peer_ran.end(), (uint8_t) 0);
+        // the second card reads the same layout the tier permuted: column-major W_down where this layer has it
+        kernels::NativeExpertLayout L = pack->experts[(size_t) layer].layout;
+        L.colmajor_down = tier->fmt(layer).sparse_down;
         for (size_t c = 0; c < ps.size(); ++c) {
             bool any = false;
             for (int p = 0; p < n; ++p) {
@@ -154,7 +157,7 @@ struct TierExperts::Impl {
             }
             if (!any) continue;
             std::string err;
-            if (!ps[c]->launch_layout(layer, pack->experts[(size_t) layer].layout, x_m, ids_m, rows, k, kind.data(), err, out_m)) {
+            if (!ps[c]->launch_layout(layer, L, x_m, ids_m, rows, k, kind.data(), err, out_m)) {
                 fail("the second card: " + err);
                 return;
             }
