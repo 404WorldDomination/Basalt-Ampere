@@ -259,7 +259,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
     static bool entered = false;
     if (!entered) {
         entered = true;
-        basalt::log::warn("basalt batch", "batch window: n=%d R=%d graphs=%d", v.n, R, (int) graphs);
+        basalt::log::info("basalt batch", "batch window: n=%d R=%d graphs=%d", v.n, R, (int) graphs);
     }
     std::vector<uint64_t> bkey;
     if (graphs) {

@@ -394,7 +394,7 @@ private:
             static bool replayed = false;
             if (!replayed) {
                 replayed = true;
-                basalt::log::warn("basalt batch", "batch head graph replay: the first captured head replays (BASALT_DECODE_GRAPH=0 runs eager)");
+                basalt::log::info("basalt batch", "batch head graph replay: the first captured head replays (BASALT_DECODE_GRAPH=0 runs eager)");
             }
             DS_CUDA(core::window_sync::timed_graph_launch(*slot, stream_));
             return true;
