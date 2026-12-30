@@ -126,6 +126,9 @@ difference is -0.00027 ± 0.00018 in KLD and -0.032 ± 0.077 points in top-1 agr
 other 410 conversations they give +0.00024 ± 0.00028 and -0.072 ± 0.093 points: other experts have temporary copies on the card then,
 which moves the same build's top-1 agreement by up to 0.104 ± 0.090 points between the two runs.
 
+The second card's part alone was measured against the same build with that card's prompt computation switched off, at the same
+placement: +0.00008 ± 0.00012 in KLD and +0.011 ± 0.043 points in top-1 agreement on the 27 conversations.
+
 ## Tensor mode
 
 `--gpu-mode tensor` ([GPUs](../configuration/gpus.md#tensor-mode)) splits each layer between two cards and sums the halves:
