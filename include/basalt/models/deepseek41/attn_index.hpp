@@ -165,6 +165,10 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
 void top_rows(const float* scores, int n, int K, int32_t* out, int out_ld, int32_t* out_n, const int32_t* pos, int ratio,
               int block_size, void* workspace, void* stream);
 size_t top_rows_workspace_bytes(int max_rows);
+/// The same one-block selection on the 12-bit histogram kernel (the BASALT_TOPK12 selection): the parity test's
+/// hook to run both kernels over identical scores. `block_size` is unused, as in the prompt path's call.
+void top_rows12(const float* scores, int n, int K, int32_t* out, int out_ld, int32_t* out_n, const int32_t* pos, int ratio,
+                int block_size, void* stream);
 
 /// y[t][o] = dot(w[o][0..in), x[t][0..in)) with bf16 weights, in a multiple of 8, T <= kMaxT.
 void gemv_bf16(const uint16_t* w, const float* x, int n_tokens, int in, int out, float* y, void* stream);

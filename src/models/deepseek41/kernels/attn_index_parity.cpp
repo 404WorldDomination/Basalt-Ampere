@@ -564,6 +564,61 @@ void test_top_rows(Verdict& v) {
     std::printf("top_rows: %d cases, ids bit for bit against the one-block kernel\n", cases);
 }
 
+// The 12-bit histogram selection (topk_kernel12, the BASALT_TOPK12 selection) against the one-block topk_kernel and
+// a double-precision CPU reference, on identical scores: ids, their order, the -1 padding and the count must agree
+// bit for bit between the kernels and exactly with the reference (its contract: the K highest finite scores, ties to
+// the lower index, ids ascending). The 2048/2049 populations stand at and over the boundary bin's capacity, so 2049
+// walks the refinement path; the signed-zero kind ties -0 with +0; the sparse kind carries -inf rows; several kinds
+// leave fewer valid rows than K. For 2049 equal scores and K=512 every list is the ids 0..511.
+void test_topk12(Verdict& v) {
+    std::mt19937 rng(91);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    struct C { int n; int K; int kind; const char* what; };
+    const C cs[] = {
+        {1, 1, 0, "single row"},                    {3, 16, 0, "fewer rows than K"},
+        {512, 1, 1, "K=1 with ties"},               {2048, 512, 5, "2048 equal scores"},
+        {2049, 512, 5, "2049 equal (refinement)"},  {2049, 512, 3, "2049 signed-zero ties"},
+        {4096, 512, 1, "ties across the cut"},      {4097, 512, 2, "sparse -inf rows"},
+        {10000, 512, 0, "random"},                  {65536, 512, 4, "a wide range, both signs"},
+    };
+    for (const C& c : cs) {
+        std::vector<float> s((size_t) c.n);
+        for (int i = 0; i < c.n; ++i) {
+            const float x = nd(rng);
+            switch (c.kind) {
+                case 0: s[(size_t) i] = x; break;
+                case 1: s[(size_t) i] = std::floor(x * 8.f) / 8.f; break;   // many ties
+                case 2: s[(size_t) i] = (i % 16) ? -INFINITY : x; break;    // invalid rows
+                case 3: s[(size_t) i] = (i & 1) ? -0.f : 0.f; break;        // -0 ties +0
+                case 4: s[(size_t) i] = (x > 0.f ? 1e30f : 1.f) * std::fabs(x) * (i & 1 ? -1.f : 1.f); break;
+                default: s[(size_t) i] = 1.f; break;                        // all equal
+            }
+        }
+        const int ld = std::max(c.K, 2048);   // the padding past the count is part of the contract
+        Dev<float> ds(s);
+        Dev<int32_t> a(ld), b(ld), na(1), nb(1);
+        top_rows(ds.p, c.n, c.K, a.p, ld, na.p, nullptr, 1, 0, nullptr, nullptr);
+        top_rows12(ds.p, c.n, c.K, b.p, ld, nb.p, nullptr, 1, 0, nullptr);
+        check(cudaDeviceSynchronize(), "topk12");
+        const auto ga = a.down(), gb = b.down(), gna = na.down(), gnb = nb.down();
+        // the CPU reference of the kernels' contract: valid rows (s > -inf) sorted by score descending, ties in the
+        // rows' own order (the lower index first), the first K of them, then by index ascending, -1 after them
+        std::vector<int> idx;
+        for (int i = 0; i < c.n; ++i) if (s[(size_t) i] > -INFINITY) idx.push_back(i);
+        std::stable_sort(idx.begin(), idx.end(), [&](int x, int y) { return s[(size_t) x] > s[(size_t) y]; });
+        const int want = std::min<int>(c.K, (int) idx.size());
+        std::vector<int32_t> ref(ld, -1);
+        for (int i = 0; i < want; ++i) ref[(size_t) i] = idx[(size_t) i];
+        std::sort(ref.begin(), ref.begin() + want);
+        const bool bits = ga == gb && gna[0] == gnb[0];
+        const bool ref_ok = ga == ref && gna[0] == want;
+        std::printf("topk12 n=%-6d K=%-5d %-28s kernels %s, CPU reference %s (%d ids)\n", c.n, c.K, c.what,
+                    bits ? "bit for bit" : "DIFFER", ref_ok ? "exact" : "DIFFER", want);
+        v.expect(bits, "topk_kernel12 equals topk_kernel bit for bit");
+        v.expect(ref_ok, "topk_kernel12 equals the CPU reference exactly");
+    }
+}
+
 void bench_top_rows() {
     std::mt19937 rng(78);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -727,6 +782,7 @@ int main(int argc, char** argv) {
     test_frozen(v);
     g_fmt = CacheFormat::Fp8;
     test_top_rows(v);
+    test_topk12(v);
     bench();
     bench_top_rows();
     (void) argc; (void) argv;

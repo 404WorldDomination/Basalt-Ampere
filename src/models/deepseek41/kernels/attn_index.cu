@@ -268,6 +268,14 @@ void top_rows(const float* scores, int n, int K, int32_t* out, int out_ld, int32
 
 size_t top_rows_workspace_bytes(int max_rows) { return sel_bytes(max_rows); }
 
+// top_rows's one-block selection on the 12-bit histogram kernel (the BASALT_TOPK12 selection): the parity test's
+// hook to run both kernels over identical scores.
+void top_rows12(const float* scores, int n, int K, int32_t* out, int out_ld, int32_t* out_n, const int32_t* pos, int ratio,
+                int block_size, void* stream) {
+    cudaStream_t s = as_stream(stream);
+    topk_kernel12<<<1, kTopkThreads, 0, s>>>(scores, n, K, out, out_ld, out_n, pos, ratio, block_size);
+}
+
 void indexer_weights(const IndexerArgs& a, const float* x, int n_tokens, void* workspace, void* stream) {
     if (n_tokens < 1 || n_tokens > kMaxT || a.n_comp < 1) basalt::throw_invalid("indexer_weights: bad args");
     gemv_bf16(a.w_proj, x, n_tokens, a.n_embd, kIdxHeads, carve(workspace, a.n_comp).iw, stream);
