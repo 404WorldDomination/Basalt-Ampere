@@ -7,6 +7,7 @@
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/pinned.hpp"
 #include "basalt/core/region_copy.hpp"
 #include "basalt/core/vmm.hpp"
@@ -436,7 +437,9 @@ bool ExpertTier::attach(std::string& err) {
 bool ExpertTier::init_sparse_down(std::string& err, bool permute) {
     namespace kc = kernels::cpu;
     if (!s_.sparse_down || !(kc::cpu_avx512_novbmi_ok() || kc::cpu_avx2_ok()) || n_layers_ <= 0) return true;
-    if (homes_.file > 0 || !peers_.empty() || any_per_expert() || homes_.main + cover_ != n_expert_) return true;
+    if (homes_.file > 0 || any_per_expert() || split_.on() || peer_compact_ ||
+        homes_.main + homes_.ram + homes_.peer != n_expert_)
+        return true;
     if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return true;
     const size_t down_bytes = (size_t) s_.n_embd * (size_t) (s_.n_ff / 32) * 17u;
     std::vector<int> eligible;
@@ -451,6 +454,51 @@ bool ExpertTier::init_sparse_down(std::string& err, bool permute) {
     }
     if (eligible.empty()) return true;
     const auto t0 = std::chrono::steady_clock::now();
+    // The second card's homes live on its own card: permute them there too, before anything is flagged. Every card
+    // must be able to spare one scratch matrix first, so a refusal leaves every layout as it was.
+    if (permute && homes_.peer > 0 && !peers_.empty()) {
+        std::vector<uint8_t*> scratch(peers_.size(), nullptr);
+        bool room = true;
+        for (size_t c = 0; c < peers_.size() && room; ++c) {
+            core::OnDevice on(peers_[c]->device());
+            if (!on.ok() || cudaMalloc(&scratch[c], down_bytes) != cudaSuccess) {
+                (void) cudaGetLastError();
+                scratch[c] = nullptr;
+                room = false;
+            }
+        }
+        if (!room) {
+            for (size_t c = 0; c < peers_.size(); ++c)
+                if (scratch[c]) {
+                    core::OnDevice on(peers_[c]->device());
+                    cudaFree(scratch[c]);
+                }
+            basalt::log::warn(s_.area.c_str(), "sparse column-major W_down disabled: no VRAM scratch on the second card");
+            return true;
+        }
+        for (size_t c = 0; c < peers_.size(); ++c) {
+            core::OnDevice on(peers_[c]->device());
+            std::vector<uint8_t*> downs;
+            for (int l : eligible) {
+                const size_t down_off = fmt_[(size_t) l].down_off;
+                for (int e = 0; e < n_expert_; ++e) {
+                    if (home_card(l, e) != (int) c) continue;
+                    if (const uint8_t* b = peers_[c]->slot_ptr(l, e)) downs.push_back(const_cast<uint8_t*>(b) + down_off);
+                }
+            }
+            cudaError_t ce = cudaSuccess;
+            if (!downs.empty())
+                ce = core::permute_mxfp4_down_colmajor_batch(downs.data(), (int) downs.size(), s_.n_embd, s_.n_ff,
+                                                             scratch[c], down_bytes, nullptr);
+            if (ce == cudaSuccess) ce = cudaStreamSynchronize(nullptr);
+            cudaFree(scratch[c]);
+            if (ce != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = s_.name + ": sparse column-major W_down second-card permute failed (" + cudaGetErrorString(ce) + ")";
+                return false;
+            }
+        }
+    }
     if (permute && homes_.main > 0) {
         std::vector<uint8_t*> dev_downs;
         dev_downs.reserve(eligible.size() * (size_t) homes_.main);
@@ -522,6 +570,9 @@ bool ExpertTier::init_sparse_down(std::string& err, bool permute) {
     else if (homes_.main > 0)
         basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %zu/%d layers x (%d VRAM + %d RAM) experts permuted in %.2f s",
                           eligible.size(), n_layers_, homes_.main, cover_, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    else if (homes_.peer > 0)
+        basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %zu/%d layers x (%d RAM + %d second-card) experts permuted in %.2f s",
+                          eligible.size(), n_layers_, cover_, homes_.peer, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     else
         basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %zu/%d layers x %d experts permuted in %.2f s",
                           eligible.size(), n_layers_, n_expert_, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
