@@ -91,7 +91,7 @@ class ServicePrompt:
             """The kwargs a request naming `spelling` renders with, and that prompt (None: the template refuses it)."""
             kwargs = self.thinking_kwargs(effort_kwargs(spelling) if spelling else {})
             try:
-                return kwargs, self.render_text(probe, None, kwargs)[0]
+                return kwargs, self.render_text(probe, None, kwargs)[0] + (self.opening(kwargs, None, None) or "")
             except ValueError:
                 return kwargs, None
 
@@ -202,11 +202,10 @@ class ServicePrompt:
 
     def opening(self, kwargs: dict, tools, force):
         """What ends the prompt of a reply without thinking: the forced call's opening, else the dialect's own opening
-        of the answer (nothink_opening), else None. A request with thinking keeps `force` for run()."""
+        of the answer (nothink_opening), else None. A request with thinking keeps `force` for run(). `tools`: every tool
+        the reply may call, the deferred ones too."""
         if force or kwargs.get("enable_thinking", True) is not False:
             return force
-        if isinstance(tools, ToolsWithDeferred):
-            tools = tools.eager
         return self.dialect.nothink_opening(tools) or None
 
     def minimal_off(self, kwargs: dict) -> dict:
@@ -352,7 +351,9 @@ class ServicePrompt:
         """Count even an over-context prompt. No generation will consume the embeddings."""
         self.embeddings.path = None
         try:
-            return len(self._prompt_ids(messages, tools, self.thinking_kwargs(kwargs), force, image_access, media))
+            kwargs = self.thinking_kwargs(kwargs)
+            force = self.opening(kwargs, tools, force)
+            return len(self._prompt_ids(messages, tools, kwargs, force, image_access, media))
         finally:
             self.drop_embeddings()
 

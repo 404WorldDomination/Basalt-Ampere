@@ -11,7 +11,7 @@ from typing import Iterator
 
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, KvRoomRefused
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
-from serve.frontend import Event, OutputParser, ToolsWithDeferred, ends_in_a_quote, forced_call
+from serve.frontend import Event, OutputParser, ends_in_a_quote, forced_call
 from serve.prompt import CLIP_KEY, CTX_SLACK, REPLY_KEY, PromptText
 from serve.markup import TOOL_RETRY_MIN_ROOM, ToolMarkupHold, dead_markup_tail, markup_names, tool_retry_note
 from serve.util.text import IM_END, Detokenizer, StopMatcher, stop_strings
@@ -50,7 +50,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
 
     def _written_opening(self, ids, tools) -> str | None:
         """The dialect's opening of an answer without thinking (nothink_opening), when the prompt ends with it."""
-        opening = self.dialect.nothink_opening(tools.eager if isinstance(tools, ToolsWithDeferred) else tools)
+        opening = self.dialect.nothink_opening(tools)
         if not opening:
             return None
         if isinstance(ids, PromptText):

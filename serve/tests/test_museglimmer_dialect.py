@@ -662,6 +662,23 @@ class RequiredMultiTool(unittest.TestCase):
         events = self._answer(svc, ids, thinking, self.TWO_TOOLS)
         self.assertEqual([(e.kind, e.text) for e in merged_events(events)], [("reasoning", "hm"), ("content", "Hi.")])
 
+    def test_thinking_off_with_only_deferred_tools_can_still_call_one(self):
+        """Deferred tools are not in the template's list, and the reply may call them all the same: no opening."""
+        from serve.frontend import ToolsWithDeferred
+        update = {"name": "TaskUpdate", "description": "", "parameters": {"type": "object", "properties": {}}}
+        tools = ToolsWithDeferred([], [update])
+        tok, eng, svc = self._service([" to=TaskUpdate" + MESSAGE + EOT])
+        ids, thinking, _ = svc.prepare([{"role": "user", "content": "hi"}], tools,
+                                       {"current_date": "2026-01-02", "enable_thinking": False}, 240)
+        self.assertTrue(tok.decode(list(ids)).endswith(START + "assistant"))
+        self.assertIn(("call", "TaskUpdate", {}), merged(self._answer(svc, ids, thinking, tools)))
+
+    def test_thinking_off_is_a_level_of_its_own(self):
+        _, _, svc = self._service([])
+        self.assertEqual(svc.effort_tiers(), (["xhigh", "high", "medium", "low", "none"], "xhigh"))
+        svc.reasoning_effort = "none"
+        self.assertEqual(svc.effort_tiers()[1], "none")
+
     def test_thinking_on_without_tools_writes_no_opening(self):
         msgs = [{"role": "user", "content": "hi"}]
         tok, eng, svc = self._service([])
