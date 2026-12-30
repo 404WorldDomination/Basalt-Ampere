@@ -219,7 +219,7 @@ bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool car
 }
 
 // BASALT_DECODE_GRAPH=1: the head of every batch layer replays from a cudaGraphExec captured once per composition
-// (see Session::run_batch_head); unset or 0 (the default): batch heads run as launched, as they did before the gate.
+// (see Session::run_batch_head); unset or 0 (the default): batch heads run as launched.
 bool Session::decode_graph_on() {
     static const bool on = [] {
         const char* e = std::getenv("BASALT_DECODE_GRAPH");

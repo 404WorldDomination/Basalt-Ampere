@@ -204,7 +204,7 @@ bool active() {
 
 bool usable(int ggml_type, int64_t N, int64_t K, int groups) {
     // the tile needs kSmem bytes of dynamic smem on the card the launch runs on: a card whose opt-in limit is
-    // lower (consumer Ampere: 99 KiB against the 126 KiB tile) stays on MMQ, decided here, before any launch
+    // lower (99 KiB against this 126 KiB tile) stays on MMQ, decided here, before any launch
     return supported(ggml_type) && groups >= 1 && N > 0 && K > 0 && (K % 256) == 0 && (N % 128) == 0 &&
            optin_limit() >= kSmem;
 }
