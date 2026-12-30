@@ -1,7 +1,8 @@
 // src/models/mistral5/kernels/prompt_peer_parity.cpp - GPU parity of the prompt pass's second-card kernels
 // (prompt_split, prompt_partial, prompt_join in basalt/models/mistral5/kernels.hpp) at the model's routing geometry
 // (512 experts, 10 slots, 768 latent values): against FP64 host references, a row's bits the same alone as in a chunk,
-// and the two cards' joined rows against the normed sum of every pair; one microbench line each at a 16,384-row chunk.
+// and the two cards' joined rows against the normed sum of every pair, in FP64 and by latent_combine; one microbench line
+// each at a 16,384-row chunk.
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -26,6 +27,9 @@ void expect(bool ok, const char* what) {
         ++g_fail;
     }
 }
+
+// The larger of two errors; one that is not finite stays, so a NaN fails the bound.
+double worst(double max, double err) { return std::isfinite(err) ? std::max(max, err) : INFINITY; }
 
 template <class T>
 T* dev(const std::vector<T>& h) {
@@ -98,10 +102,10 @@ void test(int rows) {
                     ref += t, mag += std::fabs(t);
                 }
             const double d = std::fabs(part[(size_t) r * W + i] - ref);
-            max_abs = std::max(max_abs, d);
-            if (mag > 0) max_rel = std::max(max_rel, d / mag);
+            max_abs = worst(max_abs, d);
+            if (mag > 0) max_rel = worst(max_rel, d / mag);
         }
-    expect(max_rel < 2.0 * K * 6e-8, "prompt_partial vs FP64 (error over the terms' magnitudes)");
+    expect(std::isfinite(max_abs) && max_rel < 2.0 * K * 6e-8, "prompt_partial vs FP64 (error over the terms' magnitudes)");
     bool alone_ok = true;
     for (int r : {0, rows / 2, rows - 1}) {
         float* one = nullptr;
@@ -121,19 +125,33 @@ void test(int rows) {
     const std::vector<float> own = host(d_own, (size_t) rows * W);
     prompt_join(d_own, d_part, rows, W, d_norm, kEps, nullptr);
     const std::vector<float> joined = host(d_own, (size_t) rows * W);
-    double j_abs = 0;
-    std::vector<double> sum(W);
+    float* d_whole = dev(std::vector<float>((size_t) rows * W));
+    latent_combine(d_e, d_rw, rows, K, W, d_norm, kEps, d_whole, nullptr);
+    const std::vector<float> whole = host(d_whole, (size_t) rows * W);
+    cudaFree(d_whole);
+    double j_abs = 0, j_rel = 0, w_abs = 0, w_rel = 0;   // against FP64, and against latent_combine
+    std::vector<double> sum(W), mag(W);
     for (int r = 0; r < rows; ++r) {
         double ss = 0;
         for (int i = 0; i < W; ++i) {
-            sum[i] = 0;
-            for (int j = 0; j < K; ++j) sum[i] += (double) c.rw[(size_t) r * K + j] * c.e[((size_t) r * K + j) * W + i];
+            sum[i] = mag[i] = 0;
+            for (int j = 0; j < K; ++j) {
+                const double t = (double) c.rw[(size_t) r * K + j] * c.e[((size_t) r * K + j) * W + i];
+                sum[i] += t, mag[i] += std::fabs(t);
+            }
             ss += sum[i] * sum[i];
         }
         const double inv = 1.0 / std::sqrt(ss / W + kEps);
-        for (int i = 0; i < W; ++i) j_abs = std::max(j_abs, std::fabs(joined[(size_t) r * W + i] - sum[i] * inv * norm[i]));
+        for (int i = 0; i < W; ++i) {
+            const double got = joined[(size_t) r * W + i], d = std::fabs(got - sum[i] * inv * norm[i]);
+            const double dw = std::fabs(got - whole[(size_t) r * W + i]), terms = mag[i] * inv * norm[i];
+            j_abs = worst(j_abs, d), j_rel = worst(j_rel, d / terms);
+            w_abs = worst(w_abs, dw), w_rel = worst(w_rel, dw / terms);
+        }
     }
-    expect(j_abs < 4.0 * K * 6e-8 * 2.0 * std::sqrt((double) K), "prompt_join vs FP64");
+    constexpr double kUlps = 4.0 * K * 6e-8;
+    expect(j_abs < kUlps * 2.0 * std::sqrt((double) K) && j_rel < kUlps, "prompt_join vs FP64");
+    expect(w_abs < kUlps * 2.0 * std::sqrt((double) K) && w_rel < kUlps, "prompt_join vs latent_combine");
     alone_ok = true;
     for (int r : {0, rows / 2, rows - 1}) {
         float *a = dev(std::vector<float>(own.begin() + (size_t) r * W, own.begin() + (size_t) (r + 1) * W));
@@ -143,8 +161,8 @@ void test(int rows) {
         cudaFree(a);
     }
     expect(alone_ok, "prompt_join row alone bitwise");
-    std::printf("rows %5d: partial vs FP64 max abs %.3g, over the terms' magnitudes %.3g; joined vs FP64 max abs %.3g\n", rows, max_abs, max_rel,
-                j_abs);
+    std::printf("rows %5d: max abs, and over the terms' magnitudes: partial vs FP64 %.3g, %.3g; joined vs FP64 %.3g, %.3g; "
+                "joined vs latent_combine %.3g, %.3g\n", rows, max_abs, max_rel, j_abs, j_rel, w_abs, w_rel);
     cudaFree(d_own), cudaFree(d_norm);
     for (void* p : {(void*) d_ids, (void*) d_mine, (void*) d_theirs, (void*) d_map, (void*) d_rw, (void*) d_e, (void*) d_part})
         cudaFree(p);
