@@ -122,7 +122,9 @@ on the full suite against v0.11.0-ampere.4:
 
 27 of the 417 conversations have a prompt above 320 tokens, which the chunked prompt path reads (44,355 rows). On those the paired
 difference is -0.00027 ± 0.00018 in KLD and -0.032 ± 0.077 points in top-1 agreement. The seven longest prompts among them (8,170 to
-31,051 tokens, 12,530 rows) alone give +0.00019 ± 0.00029 and -0.144 ± 0.081 points.
+31,051 tokens, 12,530 rows) alone give +0.00019 ± 0.00029 and -0.144 ± 0.081 points. Scored from a fresh start instead of after the
+other 410 conversations they give +0.00024 ± 0.00028 and -0.072 ± 0.093 points: other experts have temporary copies on the card then,
+which moves the same build's top-1 agreement by up to 0.104 ± 0.090 points between the two runs.
 
 ## Tensor mode
 
