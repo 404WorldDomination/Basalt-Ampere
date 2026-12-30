@@ -355,9 +355,8 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
             if (kt == mg::KvType::F8 && stage_cells && cap <= 4096) {
                 // Keep the double reference away from saturated softmax scores.
                 kp[i] &= 0xbf, vp[i] &= 0xbf;
-            } else if (kt == mg::KvType::F8) {   // keep the E4M3 inputs finite
-                if (kp[i] == 0x7f) kp[i] = 0;
-                if (vp[i] == 0x7f) vp[i] = 0;
+            } else if (kt == mg::KvType::F8) {   // no NaN code of either sign: one would make every output of its channel NaN
+                kp[i] ^= (kp[i] & 0x7f) == 0x7f, vp[i] ^= (vp[i] & 0x7f) == 0x7f;
             }
         }
         if (kt == mg::KvType::I8) {
