@@ -212,20 +212,28 @@ bool usable(int ggml_type, int64_t N, int64_t K, int groups) {
 bool gemm(const void* w, int64_t N, int64_t K, int groups, float* dst, const void* xq, int64_t M, int64_t ld_dst,
           void* stream) {
     // the smem opt-in belongs to the device the launch runs on: raise it on every card, as prefill/moe_mxfp8.cu does
+    // A refusal must leave the thread's last error cleared: the caller runs the product on MMQ, which checks
+    // cudaGetLastError() after its own launch and would abort on an error that stands ours.
     static std::atomic<bool> raised[64];
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void)cudaGetLastError();   // consume: the refusal leaves no error for the fallback's checks
+        return false;
+    }
     if (!raised[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(gemm_i8, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) != cudaSuccess)
-            return false;   // this card cannot hold the tile: the caller keeps the product on MMQ
+        if (cudaFuncSetAttribute(gemm_i8, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) != cudaSuccess) {
+            (void)cudaGetLastError();   // the failed attribute stays as the last error: consume it here
+            return false;               // this card cannot hold the tile: the caller keeps the product on MMQ
+        }
         raised[dev].store(true, std::memory_order_release);
     }
     const long long wgs = (long long)N * (K * 17 / 16);
     const dim3 grid((unsigned)(N / BR), (unsigned)((M + BC - 1) / BC), (unsigned)groups);
     gemm_i8<<<grid, NTHR, kSmem, (cudaStream_t)stream>>>((const uint8_t*)w, wgs, (const uint8_t*)xq, dst, (int)N,
                                                          (int)M, (int)K, (int)(groups * M), (long long)ld_dst);
-    if (cudaGetLastError() != cudaSuccess) return false;   // the launch itself failed: the rows stay on MMQ
-    return true;
+    // cudaGetLastError() consumes: a failed launch returns false and leaves the error cleared, so the caller's
+    // MMQ fallback does not abort on ours
+    return cudaGetLastError() == cudaSuccess;
 }
 
 }  // namespace basalt::prefill::dense_i8
