@@ -14,6 +14,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdlib>
 
 namespace basalt::prefill::dense_i8 {
@@ -177,6 +178,23 @@ gemm_i8(const uint8_t* __restrict__ Wq, long long wgs, const uint8_t* __restrict
 
 bool supported(int ggml_type) { return ggml_type == 8; }  // Q8_0
 
+// The opt-in dynamic shared memory limit of the device the launch runs on, cached per device: the attribute is
+// per-device, and a two-card split must not let the upper card run a tile its hardware cannot hold. 0 when the
+// device or the query is unknown - the caller then stays on MMQ.
+int optin_limit() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;
+    static std::atomic<int> lim[64];   // 0: not queried yet; a lost race only queries twice
+    int v = lim[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        int q = 0;
+        if (cudaDeviceGetAttribute(&q, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess || q < 0) q = -1;
+        v = q;
+        lim[dev].store(q, std::memory_order_release);
+    }
+    return v > 0 ? v : 0;
+}
+
 bool active() {
     static const bool on = [] {
         const char* e = std::getenv("BASALT_DENSE_I8");
@@ -186,20 +204,29 @@ bool active() {
 }
 
 bool usable(int ggml_type, int64_t N, int64_t K, int groups) {
-    return supported(ggml_type) && groups >= 1 && N > 0 && K > 0 && (K % 256) == 0 && (N % 128) == 0;
+    // the tile needs kSmem bytes of dynamic smem on the card the launch runs on: a card whose opt-in limit is
+    // lower (consumer Ampere: 99 KiB against the 126 KiB tile) stays on MMQ, decided here, before any launch
+    return supported(ggml_type) && groups >= 1 && N > 0 && K > 0 && (K % 256) == 0 && (N % 128) == 0 &&
+           optin_limit() >= kSmem;
 }
 
-void gemm(const void* w, int64_t N, int64_t K, int groups, float* dst, const void* xq, int64_t M, int64_t ld_dst,
+bool gemm(const void* w, int64_t N, int64_t K, int groups, float* dst, const void* xq, int64_t M, int64_t ld_dst,
           void* stream) {
-    static bool raised = [] {
-        (void)cudaFuncSetAttribute(gemm_i8, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
-        return true;
-    }();
-    (void)raised;
+    // the smem opt-in belongs to the device the launch runs on: raise it on every card, as prefill/moe_mxfp8.cu does
+    static std::atomic<bool> raised[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (!raised[dev].load(std::memory_order_acquire)) {
+        if (cudaFuncSetAttribute(gemm_i8, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) != cudaSuccess)
+            return false;   // this card cannot hold the tile: the caller keeps the product on MMQ
+        raised[dev].store(true, std::memory_order_release);
+    }
     const long long wgs = (long long)N * (K * 17 / 16);
     const dim3 grid((unsigned)(N / BR), (unsigned)((M + BC - 1) / BC), (unsigned)groups);
     gemm_i8<<<grid, NTHR, kSmem, (cudaStream_t)stream>>>((const uint8_t*)w, wgs, (const uint8_t*)xq, dst, (int)N,
                                                          (int)M, (int)K, (int)(groups * M), (long long)ld_dst);
+    if (cudaGetLastError() != cudaSuccess) return false;   // the launch itself failed: the rows stay on MMQ
+    return true;
 }
 
 }  // namespace basalt::prefill::dense_i8

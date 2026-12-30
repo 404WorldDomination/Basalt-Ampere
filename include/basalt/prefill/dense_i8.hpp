@@ -19,14 +19,17 @@ bool supported(int ggml_type);
 /// BASALT_DENSE_I8=1, read once: the gate the prefill path checks per call.
 bool active();
 
-/// Whether `gemm` takes this shape: Q8_0, K % 256 == 0, N % 128 == 0. Anything else stays on MMQ.
+/// Whether `gemm` takes this shape: Q8_0, K % 256 == 0, N % 128 == 0, and the current device's opt-in shared
+/// memory holds the tile. Anything else (a smaller-tile card included) stays on MMQ.
 bool usable(int ggml_type, int64_t N, int64_t K, int groups);
 
 /// For every group g, `M` output rows into dst + g * N with row stride `ld_dst` (floats): the g-th Q8_0 matrix
 /// of [N][K] (`groups` of them, N * K * 34 / 32 bytes apart) times rows [g * M, (g + 1) * M) of `xq` - the q8_1
 /// activations `mmq::quantize` wrote for weights of this type (the block_q8_1_mmq layout, D4 scales, R = groups
 /// * M rows of K values). `M` up to the grid's 65535 tiles.
-void gemm(const void* w, int64_t N, int64_t K, int groups, float* dst, const void* xq, int64_t M, int64_t ld_dst,
+/// False when this card cannot run the kernel (its shared-memory opt-in, or the launch failed): nothing was
+/// written, the caller must take the product on MMQ instead.
+bool gemm(const void* w, int64_t N, int64_t K, int groups, float* dst, const void* xq, int64_t M, int64_t ld_dst,
           void* stream);
 
 }  // namespace basalt::prefill::dense_i8

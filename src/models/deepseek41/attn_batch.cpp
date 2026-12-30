@@ -243,21 +243,23 @@ private:
 
     // y[S][rows] = x . W^T for one dense matrix (x already quantized for its type). With groups > 1 the matrix is
     // block-diagonal: group g takes rows [g * S, (g + 1) * S) of xq and scatters its rows through ids.
-    // BASALT_DENSE_I8=1 and a Q8_0 weight of a kernel shape (K % 256, N % 128): the int8 tensor-core path
-    // instead, reading the Q8_0 blocks in place, bit-identical with MMQ. Other shapes stay on MMQ.
+    // BASALT_DENSE_I8=1, a Q8_0 weight of a kernel shape (K % 256, N % 128) and a card whose opt-in shared memory
+    // holds the tile: the int8 tensor-core path instead, reading the Q8_0 blocks in place, bit-identical with MMQ.
+    // Other shapes and cards stay on MMQ.
     void gemm(const DevTensor* w, int rows, int cols, const void* xq, int S, float* dst, void* stream,
               int groups = 1, const int32_t* ids = nullptr, const int32_t* bounds = nullptr) {
         namespace di8 = basalt::prefill::dense_i8;
-        if (di8::active() && di8::usable(w->type, rows, cols, groups)) {
-            di8::gemm(w->ptr, rows, cols, groups, dst, xq, S, (int64_t) rows * (groups > 1 ? groups : 1), stream);
-            return;
-        }
-        if (di8::active() && di8::supported(w->type)) {  // once per process: the next pack gets a hint by name
-            static std::atomic<bool> warned {false};
+        if (di8::active() && di8::supported(w->type)) {
+            // usable() cuts shapes and cards that cannot hold the tile before any launch; a false gemm is a
+            // failed launch: the product falls through to MMQ, whose rows are then the window's
+            if (di8::usable(w->type, rows, cols, groups) &&
+                di8::gemm(w->ptr, rows, cols, groups, dst, xq, S, (int64_t) rows * (groups > 1 ? groups : 1), stream))
+                return;
+            static std::atomic<bool> warned {false};   // once per process: the next pack gets a hint by name
             if (!warned.exchange(true, std::memory_order_relaxed))
                 basalt::log::warn("basalt deepseek41",
                                   "BASALT_DENSE_I8: a Q8_0 dense weight of shape %dx%d (groups %d) is outside the "
-                                  "int8 kernel shapes (K %% 256 == 0, N %% 128 == 0) - it stays on MMQ",
+                                  "int8 kernel shapes or its shared memory (K %% 256 == 0, N %% 128 == 0) - it stays on MMQ",
                                   cols, rows, groups);
         }
         namespace mmq = basalt::prefill::mmq;
