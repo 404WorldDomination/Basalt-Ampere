@@ -395,6 +395,12 @@ int main(int argc, char** argv) {
         printf("moe_mxfp4_i8_v2: needs an sm_80 or newer GPU, skipped\n");
         return 77;
     }
+    int smem_optin = 0;   // the kernel asks for 138 KB of dynamic smem: cards that cannot opt that high skip too
+    if (cudaDeviceGetAttribute(&smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0) != cudaSuccess ||
+        smem_optin < 138240) {
+        printf("moe_mxfp4_i8_v2: the device cannot opt into the kernel's shared memory, skipped\n");
+        return 77;
+    }
     if (argc > 2 && !strcmp(argv[1], "r")) return replay(argv[2]);   // a capture, on its own: no dimensions
     const int M = argc > 1 ? atoi(argv[1]) : 256;     // gathered token rows (multiple of 128)
     const int N = argc > 2 ? atoi(argv[2]) : 512;     // weight rows
