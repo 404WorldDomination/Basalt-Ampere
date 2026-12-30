@@ -63,7 +63,7 @@ void PromptPath::close_peer_run() {
 void PromptPath::open_peer_run() {
     core::ExpertTier* tier = m_.tier();
     const Geometry& g = m_.geo();
-    if (tier->peers().size() != 1 || direct_[0] || iq_layers_ < g.n_moe) return;
+    if (tier->peers().size() != 1 || direct_[0] || !gguf_int8_) return;
     const int NE = g.n_expert, NL = g.n_moe, k = g.n_used, LT = g.n_latent, F = g.n_ff_exp;
     constexpr int B = PeerRun::kBlock;
     const int64_t P = (int64_t) B * k, Q = PeerRun::kPairs;

@@ -86,7 +86,7 @@ struct TierExperts::Impl {
     std::vector<cpu::ExpertJobMulti> jobs;
     std::vector<int> job_of;
     std::vector<int> job_miss;           // [pairs] a job's expert among the layer's distinct ones off the cards
-    std::vector<kernels::NativeExpertLayout> layout;   // [layer] the card's experts' kernels, which a second card runs too (same bits)
+    const Pack* pack = nullptr;             // its layers' formats: a second card runs the card's kernels (same bits)
     std::vector<int32_t> kind;              // [pairs] a visit's pairs the second card computes (2)
     std::vector<uint8_t> peer_ran;          // [card] a launch of this visit is outstanding on it
     std::thread server;
@@ -145,6 +145,9 @@ struct TierExperts::Impl {
         const auto& ps = tier->peers();
         bool peer_on = false;
         std::fill(peer_ran.begin(), peer_ran.end(), (uint8_t) 0);
+        // the second card reads the same layout the tier permuted: column-major W_down where this layer has it
+        kernels::NativeExpertLayout L = pack->experts[(size_t) layer].layout;
+        L.colmajor_down = tier->fmt(layer).sparse_down;
         for (size_t c = 0; c < ps.size(); ++c) {
             bool any = false;
             for (int p = 0; p < n; ++p) {
@@ -154,7 +157,7 @@ struct TierExperts::Impl {
             }
             if (!any) continue;
             std::string err;
-            if (!ps[c]->launch_layout(layer, layout[(size_t) layer], x_m, ids_m, rows, k, kind.data(), err, out_m)) {
+            if (!ps[c]->launch_layout(layer, L, x_m, ids_m, rows, k, kind.data(), err, out_m)) {
                 fail("the second card: " + err);
                 return;
             }
@@ -450,7 +453,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.on_peer.assign(tab_n, 0);
     p.peer_card.assign(tab_n, -1);
     p.peer_ran.assign(tier.peers().size(), 0);
-    for (const ExpertLayer& layer : m.pack().experts) p.layout.push_back(layer.layout);
+    p.pack = &m.pack();
     p.blob.assign(tab_n, nullptr);
     p.jobs.resize((size_t) p.pairs);
     p.job_of.assign((size_t) g.n_expert, -1);
@@ -491,7 +494,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     tier.settle();
     if (!tier.peers().empty()) {
         std::string why;
-        p.pd = PeerDirect::make(tier, g, p.layout, m.batch_rows(), why);
+        p.pd = PeerDirect::make(tier, m.pack(), m.batch_rows(), why);
         if (!p.pd) basalt::log::warn("basalt mistral5", "peer exchange through the host: %s", why.c_str());
     }
     if (!p.place(nullptr, err) || cudaDeviceSynchronize() != cudaSuccess) {

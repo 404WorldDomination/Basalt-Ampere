@@ -742,7 +742,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         }
         // Keep synchronous when At::Up/At::Down adapters run: with inp_alias_, w.xf == w.xr == w.latn,
         // so mid()'s latent_combine(..., w.latn) would overwrite w.xf before adapted_mlp() reads it.
-        const bool scan_beside = !fork && b.b.kind == Kind::Gdp && prompt_->own_scan_bufs() &&
+        const bool scan_beside = !fork && b.b.kind == Kind::Gdp && prompt_->own_scan_bufs(b.moe.layer) &&
                                  !touched(w, At::Up) && !touched(w, At::Down);
         const bool peer_beside = !fork && b.moe.layer >= 0 && prompt_->peer_computes();
         if (b.moe.layer >= 0) {

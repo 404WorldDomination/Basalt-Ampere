@@ -1,119 +1,104 @@
-// src/models/mistral5/prompt_iq.cpp - a prompt chunk's routed experts in the GGUF formats, below sm_89: the pairs sorted by
-// expert, so that MMQ unpacks an expert's weights once for all of its rows.
+// src/models/mistral5/prompt_iq.cpp - a prompt chunk's routed experts in the formats the tensor cores do not read: the
+// decode windows' products over the staged layer, the chunk's pairs grouped by expert so each one's weights are read once.
+#include "basalt/core/expert_tier.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "models/mistral5/prompt.hpp"
-
-#include "basalt/kernels/expert_plan.hpp"
-#include "basalt/models/mistral5/kernels.hpp"
-#include "basalt/prefill/moe_mmq.hpp"
 #include "models/mistral5/session_internal.hpp"
 
-#include <algorithm>
-#include <stdexcept>
-#include <string>
-
 namespace basalt::models::mistral5 {
+
 namespace bk = basalt::kernels;
-namespace mmq = basalt::prefill::mmq;
 
 namespace {
-void iq_check(cudaError_t e) {
-    if (e != cudaSuccess) throw std::runtime_error(std::string("mistral5 prompt experts: ") + cudaGetErrorString(e));
+
+void check(cudaError_t e) {
+    if (e != cudaSuccess) throw std::runtime_error(std::string("prompt experts: ") + cudaGetErrorString(e));
 }
+
 }  // namespace
 
-// Whether the prompt has products for every layer's expert formats, and which layers are GGUF ones. The MTP block's experts
-// run on the window kernels alone.
-bool PromptPath::check_formats(std::string& err) {
+void PromptPath::native_experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
-    for (int l = 0; l < g.n_moe; ++l) {
-        const ExpertLayer& e = m_.pack().experts[(size_t) l];
-        if (e.gu_type == kTypeMxfp4 && e.d_type == kTypeMxfp4) continue;
-        ++iq_layers_;
-        if (kPreSm89 && e.gu_type != kTypeMxfp4 && e.d_type != kTypeMxfp4 && mmq::fits(e.gu_type, g.n_ff_exp) &&
-            mmq::fits(e.d_type, g.n_latent))
-            continue;
-        err = "layer " + std::to_string(l) + "'s experts (types " + std::to_string(e.gu_type) + " and " + std::to_string(e.d_type) +
-              ") have no prompt kernels in this build";
-        return false;
-    }
-    return true;
-}
-
-// The kernels of the pack's expert formats onto the current card, before a read's first launch waits for them.
-void PromptPath::load_products() const {
-    const auto& layers = m_.pack().experts;
-    for (int l = 0; l < m_.geo().n_moe; ++l) {
-        if (l > 0 && layers[(size_t) l].gu_type == layers[(size_t) l - 1].gu_type && layers[(size_t) l].d_type == layers[(size_t) l - 1].d_type)
-            continue;
-        mmq::load(layers[(size_t) l].gu_type, m_.geo().n_ff_exp), mmq::load(layers[(size_t) l].d_type, m_.geo().n_latent);
-    }
-}
-
-void PromptPath::iq_experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
-    const int NE = m_.geo().n_expert;
-    bk::moe_sort(ids, rows, m_.geo().n_used, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, nullptr, st);
-    iq_check(cudaMemcpyAsync(iq_host_, eb_.bounds, (size_t) (NE + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
-    iq_check(cudaStreamSynchronize(st));   // the copies of the previous call's segments have left iq_host_ too
-    IqCard c;
-    c.mmq = mmq_.get();
-    c.xq_lat = xq_int8_, c.xq_h = xq_h_, c.h = h_, c.pairs = iq_pairs_;
-    c.rows = iq_rows_, c.bounds = eb_.blk, c.tok = eb_.tok, c.dst = eb_.dst;
-    c.up = up_ptrs_ + (size_t) l * NE, c.dn = dn_ptrs_ + (size_t) l * NE;
-    iq_products(c, l, lat, iq_host_, out, st);
-}
-
-// Sorted pairs whose experts are all on the current card, in segments of at most c.pairs (an expert may span two). MMQ's
-// compact grid counts its tiles from bounds that start at 0 over exactly total_rows rows, so every segment has activation rows
-// and bounds of its own.
-void PromptPath::iq_products(const IqCard& c, int l, const float* lat, int32_t* host, float* out, cudaStream_t st) const {
-    const Geometry& g = m_.geo();
+    const bk::NativeExpertLayout& L = m_.pack().experts[(size_t) l].layout;
+    Work& w = *w_;
+    // all the latents first: `out` can lie over them
+    const size_t stride = bk::native_q8_1_bytes(g.n_latent);
+    for (int r = 0; r < rows; r += 256)
+        bk::native_quantize_q8_1(lat + (size_t) r * g.n_latent, (uint8_t*) w.exq + (size_t) r * stride, g.n_latent,
+                                 std::min(256, rows - r), st);
+    std::vector<int32_t> choices((size_t) rows * g.n_used);
+    check(cudaMemcpyAsync(choices.data(), ids, choices.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    check(cudaStreamSynchronize(st));
+    // A split expert is read again in each group. With file read-ahead, pack more
+    // routes into the same staging slots, bounded by the unused hidden-row scratch.
+    core::FileReads* reader = chosen_pin_ ? m_.tier()->prompt_reader() : nullptr;
+    int most = reader ? iq::kFileEntries : iq::kEntries;
+    while (bk::native_expert_scratch_bytes(L, most) > ExpertBufs::hidden_bytes(g, rows_)) most /= 2;
     const ExpertLayer& layer = m_.pack().experts[(size_t) l];
-    const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp, pairs = host[NE];
-    const int32_t* bounds = host;
-    int32_t* seg = host + NE + 1;
-    // Every segment adds its end and repeats at most one expert.
-    if (NE + 2 * ((pairs + c.pairs - 1) / c.pairs) > iq_host_ints() - NE - 1)
-        throw std::runtime_error("mistral5 prompt experts: too many segments");
-    for (int p0 = 0, e0 = 0; p0 < pairs;) {
-        const int p1 = (int) std::min<int64_t>(pairs, p0 + c.pairs), n = p1 - p0;
-        while (bounds[e0 + 1] <= p0) ++e0;
-        int e1 = e0, most = 0;
-        seg[0] = 0;
-        for (; e1 < NE && bounds[e1] < p1; ++e1) {
-            seg[e1 - e0 + 1] = std::min(bounds[e1 + 1], p1) - p0;
-            most = std::max(most, seg[e1 - e0 + 1] - seg[e1 - e0]);
+    const core::ExpertTier* tier = m_.tier();
+    const void* const* dev = &up_h_[(size_t) l * g.n_expert];   // null: to be copied in (with selective_ only)
+    iq::Plan& plan = native_plan_;   // (the stream has just run dry: no copy still reads the plan before)
+    plan = iq::group_routes(choices, g.n_expert, g.n_used, selective_ ? stage_n_ : 0,
+                            [&](int e) { return dev[e] ? iq::Card : tier->ram_blob(l, e) ? iq::Ram : iq::File; }, most);
+    check(cudaMemcpyAsync(w.ex_dst, plan.dst.data(), plan.dst.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    check(cudaMemcpyAsync(w.ex_tok, plan.tok.data(), plan.tok.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    if (selective_) chosen_n_ += plan.used;
+
+    const uint64_t slot = m_.stage_slot();
+    struct Drain {   // nothing thrown below leaves a read going into a buffer the next prompt frees
+        core::FileReads* reader;
+        ~Drain() {
+            std::string ignored;
+            if (reader && reader->busy()) reader->wait(ignored);
         }
-        const int ne = e1 - e0;
-        iq_check(cudaMemcpyAsync(c.bounds, seg, (size_t) (ne + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, st));
-        seg += ne + 1;
-        mmq::quantize(lat, c.tok + p0, c.xq_lat, layer.gu_type, LT, LT, n, st);
-        mmq::Product up;
-        up.type = layer.gu_type;
-        up.w_rows = F;
-        up.w_cols = LT;
-        up.n = ne;
-        up.w_ptrs = c.up + e0;
-        up.xq = c.xq_lat;
-        up.bounds = c.bounds;
-        up.ids = c.rows;
-        up.total_rows = n;
-        up.max_rows = most;
-        up.dst = c.h;
-        up.ld_dst = F;
-        c.mmq->run(up, st);
-        relu2(c.h, c.h, (int64_t) n * F, g.clamp, st);
-        mmq::quantize(c.h, nullptr, c.xq_h, layer.d_type, F, F, n, st);
-        mmq::Product dn = up;
-        dn.type = layer.d_type;
-        dn.w_rows = LT;
-        dn.w_cols = F;
-        dn.w_ptrs = c.dn + e0;
-        dn.xq = c.xq_h;
-        dn.ids = c.dst + p0;
-        dn.dst = out;
-        dn.ld_dst = LT;
-        c.mmq->run(dn, st);
-        p0 = p1;
+    } drain{reader};
+    const auto read_ahead = [&](size_t i) {   // group i's experts from the file, once its half's last copies have left the buffer
+        if (!reader || i >= plan.groups.size()) return;
+        const iq::Group& h = plan.groups[i];
+        const size_t b = i % (size_t) banks_;
+        check(cudaEventSynchronize(copied_[b]));
+        std::vector<core::FileReads::Blob> blobs;
+        for (int j = 0; j < h.n; ++j)
+            blobs.push_back({m_.pack().experts_range.offset + layer.offset + (uint64_t) h.id[j] * layer.blob_bytes, layer.blob_bytes,
+                             chosen_pin_ + (b * stage_n_ + j) * slot});
+        reader->start(blobs, /*bulk=*/true);
+    };
+    size_t first_file = 0;
+    while (first_file < plan.groups.size() && plan.groups[first_file].home != iq::File) ++first_file;
+    read_ahead(first_file);
+    for (size_t i = 0; i < plan.groups.size(); ++i) {
+        iq::Group& h = plan.groups[i];
+        const size_t b = i % (size_t) banks_;
+        if (h.home == iq::Card) {
+            for (int j = 0; j < h.n; ++j) h.ptr[j] = (unsigned long long) dev[h.id[j]];
+        } else {
+            const bool filed = h.home == iq::File && reader;
+            std::string err;
+            if (filed && !reader->wait(err)) throw std::runtime_error(err);
+            chosen_copied_ += h.n, chosen_file_ += h.home == iq::File ? h.n : 0;
+            check(cudaStreamWaitEvent(copy_, done_[b], 0));
+            for (int j = 0; j < h.n; ++j) {
+                const size_t at = (b * stage_n_ + j) * slot;
+                h.ptr[j] = (unsigned long long) (staging_ + at);
+                const uint8_t* from = filed ? chosen_pin_ + at : tier->host_blob(l, h.id[j]);
+                if (!from) throw std::runtime_error("prompt experts: an expert has no copy to read");
+                if (filed || tier->pinned_blob(l, h.id[j]))
+                    batch_dst_.push_back(staging_ + at), batch_src_.push_back(from), batch_len_.push_back(layer.blob_bytes);
+                else
+                    check(cudaMemcpyAsync(staging_ + at, from, layer.blob_bytes, cudaMemcpyHostToDevice, copy_));
+            }
+            flush_copies(cudaMemcpyHostToDevice, copy_);
+            check(cudaEventRecord(copied_[b], copy_));
+            check(cudaStreamWaitEvent(st, copied_[b], 0));
+            if (h.home == iq::File) read_ahead(i + 1);
+        }
+        check(cudaMemcpyAsync(w.ex_ptr, h.ptr, h.n * sizeof(h.ptr[0]), cudaMemcpyHostToDevice, st));
+        check(cudaMemcpyAsync(w.ex_start, h.start, (h.n + 2) * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        check(cudaMemcpyAsync(w.ex_ng, &h.n, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst + h.first, w.ex_tok + h.first, h.n, h.start[h.n],
+                                  w.exq, eb_.xq_h, out, st);
+        if (h.home != iq::Card) check(cudaEventRecord(done_[b], st));
     }
 }
 

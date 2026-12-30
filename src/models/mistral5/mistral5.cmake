@@ -10,8 +10,8 @@ target_link_libraries(mistral5_kernels PUBLIC kernels ${_gpu_runtime_target})
 set_target_properties(mistral5_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # the indexer's block-scaled mma
 add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mistral5/places.cpp src/models/mistral5/pack.cpp src/models/mistral5/model.cpp
   src/models/mistral5/model_tp2.cpp
-  src/models/mistral5/model_tp2_weights.cpp src/models/mistral5/prompt.cpp src/models/mistral5/prompt_file_ring.cpp
-  src/models/mistral5/prompt_files.cpp src/models/mistral5/prompt_gdp_tc.cpp src/models/mistral5/prompt_iq.cpp
+  src/models/mistral5/model_tp2_weights.cpp src/models/mistral5/prompt.cpp src/models/mistral5/prompt_iq.cpp src/models/mistral5/prompt_file_ring.cpp
+  src/models/mistral5/prompt_files.cpp src/models/mistral5/prompt_gdp_tc.cpp src/models/mistral5/prompt_iq_int8.cpp
   src/models/mistral5/prompt_peer.cpp
   src/models/mistral5/prompt_products.cpp src/models/mistral5/prompt_routed.cpp src/models/mistral5/prompt_scan_fork.cpp src/models/mistral5/prompt_tp2.cpp
   src/models/mistral5/prompt_tp2_lease.cpp
@@ -102,6 +102,9 @@ if(BUILD_TESTING)
   target_link_libraries(mistral5_idle_kv_recycle_test PRIVATE warnings)
   basalt_embed_manifest(mistral5_idle_kv_recycle_test)
   basalt_cpu_test(NAME mistral5_idle_kv_recycle_test COMMAND mistral5_idle_kv_recycle_test)
+  add_executable(mistral5_prompt_iq_test src/models/mistral5/prompt_iq_test.cpp)
+  target_include_directories(mistral5_prompt_iq_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  basalt_cpu_test(NAME mistral5_prompt_iq_test COMMAND mistral5_prompt_iq_test)
   add_executable(mistral5_prompt_mark_test src/models/mistral5/prompt_mark_test.cpp)
   target_include_directories(mistral5_prompt_mark_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   basalt_cpu_test(NAME mistral5_prompt_mark_test COMMAND mistral5_prompt_mark_test)
