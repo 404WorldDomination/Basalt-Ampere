@@ -170,9 +170,15 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         }
         // a Q8_0 compressor/indexer projection is dequantized to BF16 as it loads (pack.cpp allows both types)
         const bool dequant_q8 = !narrow_router && bf16_kernel_tensor(name) && t.type == 8;
-        if (dequant_q8 && t.bytes % 34 != 0) {
-            err = "incomplete Q8_0 blocks in " + name;
-            return false;
+        if (dequant_q8) {
+            // Q8_0 is 34 bytes per 32 values: the payload must cover the whole declared matrix, not merely
+            // end on a block boundary (a tensor one block short would leave the BF16 buffer short).
+            uint64_t numel = 1;
+            for (uint64_t d : t.shape) numel *= d;
+            if (numel % 32 != 0 || t.bytes != numel / 32 * 34) {
+                err = "incomplete Q8_0 blocks in " + name;
+                return false;
+            }
         }
         if (dequant_q8) {
             d.type = 30;
