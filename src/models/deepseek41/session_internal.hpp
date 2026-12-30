@@ -373,7 +373,7 @@ private:
     // layer of one composition; the caller keeps it in a WindowRows' batch_g. A slot holding batch_graphless() marks a
     // body that failed to capture and stays eager. `body` must be capturable (no window_sync timers, no cudaMalloc).
     static cudaGraphExec_t batch_graphless() { return (cudaGraphExec_t) (intptr_t) -1; }   // NOLINT: the sentinel slot
-    static bool decode_graph_on();   // the BASALT_DECODE_GRAPH gate, read once (default on)
+    static bool decode_graph_on();   // the BASALT_DECODE_GRAPH gate, read once (default off: =1 turns it on)
     // Looks up (or reserves) the exec slot for `key`/layer `il` in `rows`'s batch_g and replays it, capturing `body`
     // the first time. On a capture failure the slot turns batch_graphless() and `body` runs eager for this window.
     template <class F>
