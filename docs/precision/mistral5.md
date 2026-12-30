@@ -120,8 +120,9 @@ on the full suite against v0.11.0-ampere.4:
 | batched prompt kernels, both cards computing | 0.05148 ± 0.00152 | 92.201 ± 0.177% | 1.06038 ± 0.00189 |
 | paired difference | -0.00005 ± 0.00005 | -0.023 ± 0.018 points | |
 
-Seven of the 417 conversations have a prompt long enough for the chunked prompt path (8,170 to 31,051 tokens, 12,530 rows). On
-those alone the paired difference is +0.00019 ± 0.00029 in KLD and -0.144 ± 0.081 points in top-1 agreement.
+27 of the 417 conversations have a prompt above 320 tokens, which the chunked prompt path reads (44,355 rows). On those the paired
+difference is -0.00027 ± 0.00018 in KLD and -0.032 ± 0.077 points in top-1 agreement. The seven longest prompts among them (8,170 to
+31,051 tokens, 12,530 rows) alone give +0.00019 ± 0.00029 and -0.144 ± 0.081 points.
 
 ## Tensor mode
 
