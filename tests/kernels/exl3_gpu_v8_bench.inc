@@ -112,8 +112,8 @@ void gpu_bench_pair_v8_dev(int h, int ff, int groups, int per, cudaStream_t s, i
     const double mb = (double) set_bytes / 1e6;
     std::printf("bench PAIR1 v8_dev %s (%dx%d, %s): %2d experts x %d token%s: warm %.1f us per call (%.0f GB/s), "
                 "cold over %.0f MB %.1f us (%.0f GB/s) of %.1f MB weights\n",
-                window == 18 ? "W18" : "W16", h, ff, only_n ? "one rate" : "mix ~3.00 bpw", groups, per, per > 1 ? "s" : "", warm, mb / warm * 1e3, mb * rot,
-                cold, mb / cold * 1e3, mb);
+                window == 18 ? "W18" : "W16", h, ff, only_n ? ("n " + std::to_string(only_n)).c_str() : "mix ~3.00 bpw", groups, per,
+                per > 1 ? "s" : "", warm, mb / warm * 1e3, mb * rot, cold, mb / cold * 1e3, mb);
 
     cudaEventDestroy(e0); cudaEventDestroy(e1);
     cudaFree(d_blobs); cudaFree(d_x); cudaFree(d_scr); cudaFree(d_out); cudaFree(d_descs);
