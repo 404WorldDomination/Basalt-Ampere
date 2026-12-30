@@ -32,6 +32,8 @@ when the defaults raise the penalty with all three of `top_k`, `top_p` and `min_
 
 Also read: `max_tokens` / `max_completion_tokens` (`0` or `-1` = the rest of the context), `stop`, `reasoning_effort`,
 `enable_thinking`, `reasoning_budget_tokens` (`0` = no thinking budget). Anthropic's `thinking.budget_tokens` is the same budget.
+Muse Glimmer's template has no thinking-off switch: without tools, thinking off starts the reply as the answer; with tools it
+is the lowest effort, and the reply may still open with reasoning.
 An earlier assistant message's thinking is read from `reasoning_content`, or from `reasoning` when that is absent.
 
 llama.cpp clients also work: `POST /tokenize` (`content`, `parse_special`) and `/detokenize` (`tokens`) use the model's tokenizer, `/props` reports `chat_template_caps` for the model (tool calls, parallel calls, reasoning effort,
