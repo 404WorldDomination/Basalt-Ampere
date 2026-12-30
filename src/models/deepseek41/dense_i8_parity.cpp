@@ -93,9 +93,10 @@ int run() {
             p.dst = ym.p; p.ld_dst = N;
             ctx.run(p, st);
             check(cudaStreamSynchronize(st), "MMQ");
-            const bool i8 = di8::usable(kQ8, N, K, 1) &&
-                            di8::gemm(dw.p, N, K, 1, y8.p, dxq.p, M, N, st);
+            const bool eligible = di8::usable(kQ8, N, K, 1);   // the card's eligibility, apart from the launch
+            const bool i8 = eligible && di8::gemm(dw.p, N, K, 1, y8.p, dxq.p, M, N, st);
             check(cudaStreamSynchronize(st), "dense_i8");
+            v.expect(!eligible || i8, "dense_i8 launches on an eligible card");
             const auto gm = ym.down(), g8 = y8.down();
             const auto gxq = dxq.down();
             // the reference: the product in double of the dequantized operands as the kernels read them (the
@@ -127,6 +128,8 @@ int run() {
             if (i8)
                 std::printf(", int8 vs CPU rms_rel %.2e max_rel %.2e, int8 vs MMQ %s", e8.rms_rel, e8.max_rel,
                             bits ? "bit for bit" : "DIFFERS");
+            else if (eligible)
+                std::printf(", the int8 launch FAILED on an eligible card");
             else
                 std::printf(", the int8 kernel is unsupported on this card (its shared-memory limit): MMQ only");
             std::printf("\n");
