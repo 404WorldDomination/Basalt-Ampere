@@ -107,6 +107,32 @@ class BuildAmpereBenchIndexTest(unittest.TestCase):
             self.assertTrue(problems)
             self.assertIsNone(index)
 
+    def test_blackwell_reference_filters_and_deduplicates(self):
+        with tempfile.TemporaryDirectory() as td:
+            amp = os.path.join(td, "amp")
+            up = os.path.join(td, "up")
+            write_community_dir(amp, [make_row(submitter="alice", model="Qwen4-35B-A3B", gpu_name="RTX 3090")])
+
+            bw_old = make_row(submitter="u1", model="Qwen4-35B-A3B", gpu_name="RTX 5090", vram=32, power=575)
+            bw_old["engine_version"] = "0.10.0"
+            bw_v11 = make_row(submitter="u2", model="Qwen4-35B-A3B", gpu_name="RTX 5090", vram=32, power=575)
+            bw_v11["engine_version"] = "0.11.0"
+            bw_v11["decode_conv_tps"] = 420.0
+            bw_v12 = make_row(submitter="u3", model="Qwen4-35B-A3B", gpu_name="RTX 5090", vram=32, power=575)
+            bw_v12["engine_version"] = "0.12.0"
+            bw_v12["decode_conv_tps"] = 450.0
+            other_model = make_row(submitter="u4", model="Inkling-2-Mini", gpu_name="RTX 5090", vram=32, power=575)
+            other_model["engine_version"] = "0.12.0"
+            non_bw = make_row(submitter="u5", model="Qwen4-35B-A3B", gpu_name="RTX 3090", vram=24, power=350)
+            non_bw["engine_version"] = "0.12.0"
+            write_community_dir(up, [bw_old, bw_v11, bw_v12, other_model, non_bw])
+
+            problems, index = build_ampere_bench_index.build_blackwell_reference_index(up, amp)
+            self.assertEqual(problems, [])
+            self.assertEqual(len(index["runs"]), 1)
+            self.assertEqual(index["runs"][0]["submitter"], "u3")
+            self.assertEqual(index["runs"][0]["engine_version"], "0.12.0")
+
 
 if __name__ == "__main__":
     unittest.main()

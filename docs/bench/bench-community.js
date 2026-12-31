@@ -5,11 +5,23 @@
 (function (root) {
   'use strict';
 
-  // bench-md.js normalises GPU names; in Node it is required, in the browser it is loaded first
+  // bench-md.js normalises Ampere GPU names; in Node it is required, in the browser it is loaded first
   const BenchMd = root.BenchMd || (typeof require === 'function' ? require('./bench-md.js') : null);
   const gpuName = (s) => {
-    const n = BenchMd ? BenchMd.normGpu(s) : '';
-    return n || String(s || '').replace(/^NVIDIA\s+/i, '').replace(/^GeForce\s+/i, '').trim() || 'GPU not stated';
+    const raw = String(s || '').replace(/^NVIDIA\s+/i, '').replace(/^GeForce\s+/i, '').trim();
+    if (!raw) return 'GPU not stated';
+    // Keep Ada / Blackwell model suffixes (SUPER, Ti SUPER, Ada, PRO Blackwell, Laptop) intact.
+    if (/\b(?:SUPER|Ada|Blackwell|GB10|Laptop|50\d{2}|40\d{2})\b/i.test(raw)) {
+      return raw
+        .replace(/\s+Generation\b/i, '')
+        .replace(/\s+Workstation Edition\b/i, '')
+        .replace(/\s+Max-Q\b/i, ' Max-Q')
+        .replace(/\s+GPU\b/i, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    }
+    const n = BenchMd ? BenchMd.normGpu(raw) : '';
+    return n || raw;
   };
 
   // "--drafter mtp --spec 8" -> "MTP"; the preset's own choice is "default"
@@ -21,17 +33,19 @@
   }
 
   // One run (an index.json entry, or a run file plus its path) -> one row.
-  function row(run, link) {
+  function row(run, link, opts) {
+    const o = opts || {};
     const gpus = Array.isArray(run.gpus) ? run.gpus : [];
     const names = gpus.map((g) => gpuName(g.name));
     const same = names.length > 1 && names.every((n) => n === names[0]);
     const label = !names.length ? 'GPU not stated' : names.length === 1 ? names[0] : same ? `${names.length}× ${names[0]}` : names.join(' + ');
     const g0 = gpus[0] || {};
     const r = {
-      id: 'community#' + (run.id || run.path || Math.random()),
+      id: (o.idPrefix || 'community#') + (run.id || run.path || Math.random()),
       legacy: false,
-      set: run.preset || 'community-1',
-      engine: 'Basalt-Ampere',
+      ref: o.ref || '',
+      set: o.set || run.preset || 'community-1',
+      engine: o.engine || 'Basalt-Ampere',
       version: run.engine_version || '',
       commit: run.commit || '',
       date: run.date || '',
@@ -75,11 +89,11 @@
   }
 
   // index.json -> rows; a bare list of run files works too.
-  function parse(json, link) {
+  function parse(json, link, opts) {
     const runs = Array.isArray(json) ? json : (json && Array.isArray(json.runs) ? json.runs : []);
-    return { rows: runs.filter((x) => x && typeof x === 'object').map((x) => row(x, link)), preset: json && json.preset };
+    return { rows: runs.filter((x) => x && typeof x === 'object').map((x) => row(x, link, opts)), preset: json && json.preset };
   }
 
-  const api = { parse, row, drafterOf };
+  const api = { parse, row, drafterOf, gpuName };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.BenchCommunity = api;
 })(this);
