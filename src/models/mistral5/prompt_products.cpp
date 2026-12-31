@@ -178,6 +178,7 @@ void PromptPath::route(const uint16_t* x_hi, const uint16_t* x_lo, int rows, con
     gemm_xb(router, g.n_expert, E, x_hi, rows, rlog, g.n_expert, false, st);
     gemm_xb(router, g.n_expert, E, x_lo, rows, rlog, g.n_expert, true, st);
     bk::router_select(rlog, bias, rows, ra, ids, rw, st);
+    pr_.weights = rw;
 }
 
 size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
@@ -271,15 +272,19 @@ void PromptPath::quantize_latent(const float* lat, int rows, cudaStream_t st) {
 void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent;
-    const bool native = !m_.pack().experts[(size_t) l].mxfp4();   // (never routed or beside a scan)
+    const bool native = !m_.pack().experts[(size_t) l].mxfp4();   // (never routed)
     if (!kPreSm89 && !native && !lat_ready) quantize_latent(lat, rows, st);
-    if (kPreSm89 && !native && !routed_ && rows > kInt8Rows) {
+    // the products' rows can cover the latents (lay_work), which a later product or the second card's copy still reads
+    if (kPreSm89 && !routed_ && (gguf_int8_ || (!native && rows > kInt8Rows))) {
         cudaMemcpyAsync(route_act_, lat, (size_t) rows * LT * sizeof(float), cudaMemcpyDeviceToDevice, st);
         lat = reinterpret_cast<const float*>(route_act_);
     }
+    if (pr_.active) ids = experts_peer(l, lat, ids, rows, st);
     if (staging_ && routed_) return experts_routed(l, lat, ids, rows, out, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
-    if (native) {
+    if (gguf_int8_) {
+        iq_experts(l, lat, ids, rows, out, st);
+    } else if (native) {
         native_experts(l, lat, ids, rows, out, st);
     } else if (kPreSm89) {
         int8_experts(l, lat, ids, rows, out, st);
@@ -288,6 +293,10 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
         expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                         reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
                         (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors);
+    }
+    if (pr_.active) {   // the caller's next products write over `out` and, once the second card's copy is out, the latents
+        prompt_partial(out, ids, pr_.weights, rows, g.n_used, LT, pr_.own, st);
+        cudaStreamWaitEvent(st, pr_.sent, 0);
     }
     if (l == 0) pass_rows_ += rows;
     if (staging_ && !hold_ && l + 1 == g.n_moe && pass_timed_ && cudaEventRecord(pass_ev_[1], st) == cudaSuccess) timed_rows_ = pass_rows_;

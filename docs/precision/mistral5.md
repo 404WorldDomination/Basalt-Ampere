@@ -29,6 +29,10 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   either card. A greedy reply can depend on expert placement because the CPU and GPU products round differently.
   This also applies when automatic placement moves work to temporary GPU copies during a reply.
   Copying the drafter's RAM experts can change its proposals. The target still verifies every token.
+- **GGUF experts below sm_89:** on a card, decode and prompts read 8-bit activations (q8_1) against the stored blocks. A
+  prompt chunk's rows go through the batched MMQ kernels, sorted by expert. With a second card that computes its own experts,
+  each card sums its part of a row in FP32 and the norm is applied to the joined row, so a joined row can differ in the last
+  bits from one a single card sums.
 - **Output head in decode:** a greedy pick or a list of at most 64 tokens, on one card or a tensor pair, reads two stages.
   Every row is scored from a 2-bit copy, then the rows within 4 logits of the position's 64th best approximate score are
   scored exactly, with the whole head's bits; the other rows keep their approximate logits. The margin is measured, not
@@ -103,6 +107,27 @@ percentage points), PPL ratio 1.00534 ± 0.000208 against 1.00543 ± 0.000202. K
 paired error bar. This scoring covers the changed-output path on unfrozen high-residency peer placement; single card, tensor
 mode, `--diag-tier-frozen` and low-residency peer placements keep the 320-row cutoff and the existing row path, so their
 output does not change.
+
+### GGUF experts
+
+The reference is the release with its MXFP4 experts, so these scores include what the GGUF quantization costs. The pack has IQ3_S
+experts and ran below sm_89 on two cards in peer mode, with `--kv fp8` and the expert tiers pinned to one placement. It is paired
+on the full suite against v0.11.0-ampere.4:
+
+| Build | KLD mean | Top-1 agreement | PPL ratio |
+| --- | ---: | ---: | ---: |
+| v0.11.0-ampere.4 | 0.05153 ± 0.00152 | 92.224 ± 0.176% | 1.06057 ± 0.00188 |
+| batched prompt kernels, both cards computing | 0.05148 ± 0.00152 | 92.201 ± 0.177% | 1.06038 ± 0.00189 |
+| paired difference | -0.00005 ± 0.00005 | -0.023 ± 0.018 points | |
+
+27 of the 417 conversations have a prompt above 320 tokens, which the chunked prompt path reads (44,355 rows). On those the paired
+difference is -0.00027 ± 0.00018 in KLD and -0.032 ± 0.077 points in top-1 agreement. The seven longest prompts among them (8,170 to
+31,051 tokens, 12,530 rows) alone give +0.00019 ± 0.00029 and -0.144 ± 0.081 points. Scored from a fresh start instead of after the
+other 410 conversations they give +0.00024 ± 0.00028 and -0.072 ± 0.093 points: other experts have temporary copies on the card then,
+which moves the same build's top-1 agreement by up to 0.104 ± 0.090 points between the two runs.
+
+The second card's part alone was measured against the same build with that card's prompt computation switched off, at the same
+placement: +0.00008 ± 0.00012 in KLD and +0.011 ± 0.043 points in top-1 agreement on the 27 conversations.
 
 ## Tensor mode
 

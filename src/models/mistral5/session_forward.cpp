@@ -561,9 +561,11 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
             bk::pdl_state().plain = 1;
     } else if (!w.prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
-    latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
-    bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
-    adapt(w, {{At::LatUp, out}}, E, w.latn, rows, w.ad_zr);
+    const float* latn = w.latn;
+    if (w.prompt_rows(rows) && prompt_->peer_computes()) latn = prompt_->experts_finish(rows, mw.lat_norm, g_.rms_eps, stream_);
+    else latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+    bf16(w, mw.lat_up.w, E, LT, latn, rows, out, E);
+    adapt(w, {{At::LatUp, out}}, E, latn, rows, w.ad_zr);
     adapt(w, {{At::LatUpAfter, out}}, E, out, rows, w.ad_zr);
 }
 
@@ -742,6 +744,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         // so mid()'s latent_combine(..., w.latn) would overwrite w.xf before adapted_mlp() reads it.
         const bool scan_beside = !fork && b.b.kind == Kind::Gdp && prompt_->own_scan_bufs(b.moe.layer) &&
                                  !touched(w, At::Up) && !touched(w, At::Down);
+        const bool peer_beside = !fork && b.moe.layer >= 0 && prompt_->peer_computes();
         if (b.moe.layer >= 0) {
             StreamRead routed_rd{b.moe.read, b.moe.norm, w.xr, nullptr};
             if (!fork) {
@@ -773,6 +776,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 cudaEventRecord(join_ev_, side_);
             } else if (scan_beside) {
                 moe_start(w, b.moe, w.xr, rows, true, true);
+            } else if (peer_beside) {
+                moe_start(w, b.moe, w.xr, rows, true);   // finished after the shared MLP: the second card works meanwhile
             } else {
                 moe(w, b.moe, w.xr, rows, true, w.routed);   // release the expert rows for the mixer
             }
@@ -795,6 +800,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             if (overlap) bk::pdl_state().plain = 1;   // the next residual reads both streams
             else finish();
         }
+        if (peer_beside) finish();
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
         steer(bi);
     }
